@@ -71,7 +71,7 @@ public:
             state_->dirty |= SurfacePixels;
         }
         if (sprites) {
-            std::memcpy(frame_, sprites, frameBytes_);
+            std::memcpy(frame_, sprites, sizeof(SceneFrame));
             state_->dirty |= SurfaceSprites;
         }
         Unlock();
@@ -94,7 +94,7 @@ public:
         if ((dirty & SurfacePixels) && pixels.size() == PixelBytes(info_)) {
             std::memcpy(pixels.data(), pixels_, pixels.size());
         }
-        if (dirty & SurfaceSprites) std::memcpy(&sprites, frame_, frameBytes_);
+        if (dirty & SurfaceSprites) std::memcpy(&sprites, frame_, sizeof(SceneFrame));
         Unlock();
         return dirty;
     }
@@ -103,7 +103,6 @@ public:
         if (state_) UnmapViewOfFile(std::exchange(state_, nullptr));
         if (mapping_) CloseHandle(std::exchange(mapping_, nullptr));
         frame_ = pixels_ = nullptr;
-        frameBytes_ = 0;
         info_ = {};
     }
 
@@ -112,15 +111,16 @@ private:
         volatile LONG busy{}, queued{};
         unsigned dirty{};
     };
+    // Keep the pixel offset used by v16, whose retired light commands followed the sprites.
+    // Fresh mappings are zero-filled, so older extensions see those commands as inactive.
     struct SharedState {
         SharedFlags flags{};
+        std::uint32_t alignmentPadding{};
         SceneFrame sprites{};
+        std::byte reserved[580]{};
     };
-
-    // Version 15 stops before the animation commands and uses four-byte alignment.
-    static constexpr std::size_t LegacyFrameBytes = offsetof(SceneFrame, lightSize);
-    static_assert(LegacyFrameBytes == 1564 && sizeof(SharedFlags) == 12);
-    static_assert(offsetof(SharedState, sprites) + sizeof(SceneFrame) == sizeof(SharedState));
+    static_assert(sizeof(SharedFlags) == 12 && sizeof(SceneFrame) == 1564);
+    static_assert(offsetof(SharedState, sprites) == 16 && sizeof(SharedState) == 2160);
 
     static bool Valid(const SceneSurfaceInfo& info) {
         return info.id && info.scene && info.width && info.height && info.strokeVisible <= 1 &&
@@ -132,8 +132,11 @@ private:
     }
 
     static std::size_t Size(const SceneSurfaceInfo& info, bool legacy) {
-        const auto header = legacy ? sizeof(SharedFlags) + LegacyFrameBytes : sizeof(SharedState);
-        return header + PixelBytes(info);
+        return PixelOffset(legacy) + PixelBytes(info);
+    }
+
+    static constexpr std::size_t PixelOffset(bool legacy) {
+        return legacy ? sizeof(SharedFlags) + sizeof(SceneFrame) : sizeof(SharedState);
     }
 
     static void Name(wchar_t (&name)[80], DWORD process, std::uint64_t id, bool legacy) {
@@ -148,8 +151,7 @@ private:
             return false;
         }
         frame_ = reinterpret_cast<std::byte*>(state_) + (legacy ? sizeof(SharedFlags) : offsetof(SharedState, sprites));
-        frameBytes_ = legacy ? LegacyFrameBytes : sizeof(SceneFrame);
-        pixels_ = frame_ + frameBytes_;
+        pixels_ = reinterpret_cast<std::byte*>(state_) + PixelOffset(legacy);
         mapping_ = mapping;
         info_ = info;
         return true;
@@ -163,7 +165,6 @@ private:
         std::swap(state_, other.state_);
         std::swap(frame_, other.frame_);
         std::swap(pixels_, other.pixels_);
-        std::swap(frameBytes_, other.frameBytes_);
         std::swap(info_, other.info_);
     }
 
@@ -171,7 +172,6 @@ private:
     SharedFlags* state_{};
     std::byte* frame_{};
     std::byte* pixels_{};
-    std::size_t frameBytes_{};
     SceneSurfaceInfo info_{};
 };
 

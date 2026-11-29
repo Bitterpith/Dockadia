@@ -91,8 +91,7 @@ public:
 
     bool Advance(float dt, SceneFrame&) override {
         if (!columns_ || dt <= 0.f) return false;
-        bool recolored = AdvancePalette(dt);
-        if (CurrentPadTuning().saturation != emissionSaturation_) recolored |= RebuildPalette();
+        const bool recolored = AdvancePalette(dt);
         if (recolored) {
             PaintBase(base_);
             pixels_ = base_;
@@ -192,7 +191,6 @@ private:
 
     bool RebuildPalette() {
         bool changed{};
-        emissionSaturation_ = CurrentPadTuning().saturation;
         const float time = paletteTime_ / PageColorTransitionSeconds;
         for (int column = 0; column < columns_; ++column) {
             const float position = CenterX(column) / width_;
@@ -207,7 +205,7 @@ private:
             constexpr unsigned backgroundShare = 41; // About 16% of the local taskbar colour.
             paint.padFace = InterpolatePixel(material.face, material.gap, backgroundShare);
             paint.padRim = InterpolatePixel(material.rim, material.gap, backgroundShare);
-            paint.emission = MakeGlowColors(colors, paint.padFace, .01f * emissionSaturation_);
+            paint.emission = MakeGlowColors(colors, paint.padFace);
         }
         if (changed) {
             for (int x = 0; x < width_; ++x) {
@@ -248,11 +246,14 @@ private:
         idleLevels_[star.cell] = intensity;
     }
 
-    static PadGlow LocalGlow(const GlowColors& colors, float level, float core) {
+    static PadGlow LocalGlow(const GlowColors& colors, float level, float core, float wave) {
         if (level <= 0.f) return {};
         const auto opacity = Weight(1.f - std::exp(-2.2f * level));
         if (!opacity) return {};
-        return {InterpolatePixel(colors.body, colors.core, Weight(core / level)), opacity};
+        auto body = colors.body;
+        if (wave > 0.f && level > core && body != colors.ripple)
+            body = InterpolatePixel(body, colors.ripple, Weight(wave / (level - core)));
+        return {InterpolatePixel(body, colors.core, Weight(core / level)), opacity};
     }
 
     static PadGlow WithAmbient(PadGlow glow, std::uint32_t color, unsigned opacity) {
@@ -291,7 +292,7 @@ private:
         activeLights_ = !stars_.empty();
         const int pairHeight = std::min(2, rows_);
         const int pairStart = (rows_ - pairHeight) / 2;
-        const float washGain = std::min(1.35f, .01f * CurrentPadTuning().waveGlow);
+        constexpr float washGain = 1.35f;
         const float wash = ambient_ * washGain;
         const auto& field = motion_.Field();
         constexpr auto bodyRole = static_cast<unsigned>(audio::PadRole::Body);
@@ -299,6 +300,7 @@ private:
             const auto& light = field[column];
             const float level = std::accumulate(light.levels.begin(), light.levels.end(), 0.f);
             const float core = std::accumulate(light.core.begin(), light.core.end(), 0.f);
+            const float wave = std::accumulate(light.wave.begin(), light.wave.end(), 0.f);
             const auto& paint = paints_[column];
             const auto& colors = paint.emission;
             const unsigned region = paint.ambientRegion;
@@ -306,14 +308,14 @@ private:
             const auto washOpacity = Weight(wash * (.45f + .24f * local + .17f * light.diffuse));
             const auto washColor = InterpolatePixel(colors.wash, colors.body, Weight(.84f * light.diffuse * washGain));
             const auto background = WithAmbient({}, washColor, washOpacity);
-            const auto playing = WithAmbient(LocalGlow(colors, level, core), washColor, washOpacity);
+            const auto playing = WithAmbient(LocalGlow(colors, level, core, wave), washColor, washOpacity);
             for (int row = 0; row < rows_; ++row) {
                 const int cell = row * columns_ + column;
                 const bool paired = row >= pairStart && row < pairStart + pairHeight;
                 auto glow = paired ? playing : background;
                 if (const float idle = idleLevels_[cell]; idle > 0.f) {
                     const float combined = paired ? level + std::max(0.f, idle - light.levels[bodyRole]) : idle;
-                    glow = WithAmbient(LocalGlow(colors, combined, paired ? core : 0.f), washColor, washOpacity);
+                    glow = WithAmbient(LocalGlow(colors, combined, paired ? core : 0.f, paired ? wave : 0.f), washColor, washOpacity);
                 }
                 activeLights_ |= glow.opacity != 0;
                 if (glow == glows_[cell] && !(refreshedBase && glow.opacity)) continue;
@@ -346,7 +348,7 @@ private:
     void AdvanceAudio(float dt, std::uint64_t now) {
         const auto sample = audio_.LightPadLevels();
         const double time = sample.generation ? sample.time + std::min(.18, double(now - sample.sampledAtMs) / 1000.) : motion_.Time() + dt;
-        motion_.Advance(sample, time, dt, CurrentPadTuning());
+        motion_.Advance(sample, time, dt);
         const float target = sample.rms > .000025f ? 1.f : 0.f;
         opening_ += (target - opening_) * (1.f - std::exp(-dt / (target > opening_ ? .08f : .35f)));
         // The overall level leaves a colour floor between beats. Each region
@@ -381,7 +383,6 @@ private:
     PadMotion motion_;
     float opening_{}, ambient_{};
     decltype(audio::LightPadFrame::levels) ambientLevels_{};
-    unsigned emissionSaturation_{100};
     std::vector<IdleStar> stars_;
     std::vector<float> idleLevels_;
     std::vector<PadGlow> glows_;

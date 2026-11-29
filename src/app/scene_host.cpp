@@ -40,12 +40,6 @@ void SceneHost::Pause(TaskbarBackground& background) {
             lastFrame_ = still;
             sentFrame_ = false;
         }
-    } else if (sentFrame_ && lastFrame_.lightSize > 0.f) {
-        auto frame = lastFrame_;
-        frame.count = 0;
-        frame.lightSize = 0.f;
-        frame.lights = {};
-        if (background.Present({}, &frame)) lastFrame_ = frame;
     }
     SetPlaying(false);
 }
@@ -90,7 +84,6 @@ bool SceneHost::Refresh(TaskbarBackground& background, HWND owner, HWND taskbar,
     }
     const bool mounted = background.HasSurface(generation_);
     if (!mounted) texturesReady_ = sentFrame_ = false;
-    scene_->SetLightAnimations(background.SupportsLightAnimations());
 
     auto layout = requested;
     if (scene_->TracksTaskbarControls()) {
@@ -150,8 +143,7 @@ bool SceneHost::Tick(TaskbarBackground& background) {
     const bool hasSprites = !scene_->Assets().empty();
     const bool updateSprites = hasSprites && (!sentFrame_ || frame.width != lastFrame_.width ||
         frame.count != lastFrame_.count || frame.foregroundCount != lastFrame_.foregroundCount ||
-        frame.icon != lastFrame_.icon || frame.lightSize != lastFrame_.lightSize ||
-        (frame.lightSize > 0.f && frame.lights != lastFrame_.lights) ||
+        frame.icon != lastFrame_.icon ||
         !std::equal(frame.sprites.begin(), frame.sprites.begin() + frame.count, lastFrame_.sprites.begin()));
     const auto pixels = PaintPixels(pixelsDirty_, hasSprites && (!sentFrame_ || pixelsDirty_));
     if ((!pixels.empty() || updateSprites) && !background.Present(pixels, updateSprites ? &frame : nullptr)) return true;

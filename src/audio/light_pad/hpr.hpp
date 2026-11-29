@@ -103,8 +103,7 @@ class CausalHpr {
     float adaptive_{550}, reference_{}, quiet_{};
 };
 
-// Preserve the web reference's 30 Hz HPR decisions, independently of render
-// frame rate. Only the two retained roles produce events in the native splice.
+// Sample body and detail at 30 Hz independently of the display.
 class HprEventClock {
   public:
     template <class Sink> void Push(const CausalHpr &hpr, double now, Sink &&emit) {

@@ -7,7 +7,6 @@
 #include <winrt/Windows.UI.Xaml.Hosting.h>
 #include <winrt/Windows.UI.Xaml.Media.h>
 
-#include <chrono>
 #include <cmath>
 #include <memory>
 #include <vector>
@@ -30,11 +29,6 @@ class SceneVisuals {
         SceneSprite state{};
         bool visible{};
     };
-    struct Light {
-        winrt::Windows::UI::Composition::SpriteVisual visual{nullptr};
-        winrt::Windows::UI::Composition::CompositionColorBrush color{nullptr};
-        SceneLight state{};
-    };
     using SpritePool = std::array<Sprite, MaxSceneSprites>;
 
 public:
@@ -46,9 +40,6 @@ public:
             ElementCompositionPreview::SetElementChildVisual(host_, nullptr);
         }
         sprites_ = {};
-        lights_ = {};
-        lightAnimations_ = {nullptr, nullptr};
-        lightSize_ = 0.f;
         textures_ = {};
         root_ = nullptr;
         host_ = nullptr;
@@ -112,7 +103,6 @@ public:
         for (unsigned i = 0; i < frame.count; ++i) {
             if (!Valid(frame.sprites[i])) return BackgroundReply::Skipped;
         }
-        if (!ValidLights(frame)) return BackgroundReply::Skipped;
         const float actualWidth = static_cast<float>(host_.ActualWidth());
         const float actualHeight = static_cast<float>(host_.ActualHeight());
         if (actualWidth <= 0 || actualHeight <= 0) return BackgroundReply::Skipped;
@@ -147,7 +137,6 @@ public:
         PresentSprites(root_, sprites_, frame.sprites.data(), lowerCount);
         if (foreground_)
             PresentSprites(foreground_, foregroundSprites_, frame.sprites.data() + lowerCount, frame.foregroundCount);
-        if (frame.lightSize > 0.f || lightSize_ > 0.f) PresentLights(frame);
         return BackgroundReply::Applied;
     }
 
@@ -184,80 +173,6 @@ public:
     }
 
 private:
-    bool ValidLights(const SceneFrame& frame) const {
-        if (frame.lightSize == 0.f) return true;
-        if (!textures_[0] || !(frame.lightSize > 0.f && frame.lightSize <= 512.f)) return false;
-        return std::ranges::all_of(frame.lights, [](const SceneLight& light) {
-            return !light.started || (std::isfinite(light.x) && std::isfinite(light.y) &&
-                (light.kind == SceneLightKind::Beat || light.kind == SceneLightKind::Idle));
-        });
-    }
-
-    const winrt::Windows::UI::Composition::ScalarKeyFrameAnimation& LightAnimation(SceneLightKind kind) {
-        using namespace winrt::Windows::UI::Composition;
-        auto& animation = lightAnimations_[static_cast<unsigned>(kind)];
-        if (!animation) {
-            animation = root_.Compositor().CreateScalarKeyFrameAnimation();
-            animation.Duration(std::chrono::milliseconds(SceneLightDurationMs(kind)));
-            animation.StopBehavior(AnimationStopBehavior::SetToFinalValue);
-            animation.InsertExpressionKeyFrame(0.f, L"this.StartingValue");
-            const bool idle = kind == SceneLightKind::Idle;
-            animation.InsertKeyFrame(idle ? .30f : .095f, 1.f);
-            animation.InsertKeyFrame(idle ? .60f : .29f, idle ? .72f : .52f);
-            animation.InsertKeyFrame(1.f, 0.f);
-        }
-        return animation;
-    }
-
-    void PresentLights(const SceneFrame& frame) {
-        const auto now = GetTickCount64();
-        for (unsigned i = 0; i < frame.lights.size(); ++i) {
-            auto& light = lights_[i];
-            const auto& command = frame.lights[i];
-            if (!frame.lightSize || !command.started || command.started > now ||
-                now - command.started >= SceneLightDurationMs(command.kind)) {
-                if (light.state.started) {
-                    light.visual.StopAnimation(L"Opacity");
-                    light.visual.Opacity(0.f);
-                    light.visual.IsVisible(false);
-                    light.state = {};
-                }
-                continue;
-            }
-            if (!light.visual) {
-                const auto compositor = root_.Compositor();
-                light.visual = compositor.CreateSpriteVisual();
-                light.visual.IsHitTestVisible(false);
-                light.visual.Opacity(0.f);
-                light.color = compositor.CreateColorBrush();
-                auto masked = compositor.CreateMaskBrush();
-                masked.Mask(textures_[0]->source.Brush());
-                masked.Source(light.color);
-                light.visual.Brush(masked);
-                root_.Children().InsertAtTop(light.visual);
-            }
-            if (!light.state.started || frame.lightSize != lightSize_)
-                light.visual.Size({frame.lightSize, frame.lightSize});
-            const bool moved = command.x != light.state.x || command.y != light.state.y;
-            if (!light.state.started || frame.lightSize != lightSize_ || moved)
-                light.visual.Offset({command.x - frame.lightSize * .5f, command.y - frame.lightSize * .5f, 0.f});
-            if (command.color != light.state.color) {
-                const auto channel = [&](unsigned shift) { return static_cast<std::uint8_t>(command.color >> shift); };
-                light.color.Color({channel(24), channel(16), channel(8), channel(0)});
-            }
-            if (command.started != light.state.started || moved) {
-                if (moved && light.state.started) {
-                    light.visual.StopAnimation(L"Opacity");
-                    light.visual.Opacity(0.f);
-                }
-                light.visual.IsVisible(true);
-                light.visual.StartAnimation(L"Opacity", LightAnimation(command.kind));
-            }
-            light.state = command;
-        }
-        lightSize_ = frame.lightSize;
-    }
-
     void PresentSprites(const winrt::Windows::UI::Composition::ContainerVisual& root,
                         SpritePool& pool, const SceneSprite* commands, unsigned count) {
         using namespace winrt::Windows::UI::Composition;
@@ -385,10 +300,8 @@ private:
     winrt::Windows::UI::Composition::SpriteVisual icon_{nullptr};
     std::array<std::shared_ptr<const Texture>, MaxSceneTextures> textures_{};
     SpritePool sprites_{}, foregroundSprites_{};
-    std::array<Light, MaxSceneLights> lights_{};
-    std::array<winrt::Windows::UI::Composition::ScalarKeyFrameAnimation, 2> lightAnimations_{nullptr, nullptr};
     ULONGLONG nextForegroundProbe_{};
-    float width_{}, actualWidth_{}, actualHeight_{}, lightSize_{};
+    float width_{}, actualWidth_{}, actualHeight_{};
 };
 
 }

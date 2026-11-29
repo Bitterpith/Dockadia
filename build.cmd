@@ -8,7 +8,7 @@ if not defined VS_INSTALL goto missing
 call "%VS_INSTALL%\VC\Auxiliary\Build\vcvars64.bat" >nul
 if errorlevel 1 goto missing
 if not exist out\obj mkdir out\obj
-cl /nologo /std:c++20 /O2 /W4 /WX /utf-8 /EHsc /MT /DUNICODE /D_UNICODE /LD ^
+cl /nologo /std:c++20 /O2 /W4 /WX /utf-8 /EHsc /MT /DUNICODE /D_UNICODE /LD /DWINRT_NO_SOURCE_LOCATION ^
     /Foout\obj\ /Feout\obj\DockadiaTaskbarScene16.dll src\taskbar\background_extension.cpp ^
     /link /Brepro /EXPORT:DllGetClassObject,PRIVATE /EXPORT:DllCanUnloadNow,PRIVATE user32.lib ole32.lib oleaut32.lib windowsapp.lib shlwapi.lib shcore.lib comctl32.lib
 if errorlevel 1 goto failed
@@ -46,8 +46,10 @@ cl /nologo /std:c++20 /O2 /W4 /WX /utf-8 /EHsc /MT /DUNICODE /D_UNICODE /Isrc /F
     src\audio\light_pad\light_pad_analysis.cpp ^
     src\themes\beat_grid\beat_grid.cpp ^
     out\obj\app.res out\obj\watercolor.res out\obj\pond.res out\obj\cat.res out\obj\janitor.res ^
-    /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib dwmapi.lib shell32.lib advapi32.lib ^
+    /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED user32.lib gdi32.lib dwmapi.lib shell32.lib advapi32.lib ^
     ole32.lib oleaut32.lib windowscodecs.lib mmdevapi.lib
+if errorlevel 1 goto failed
+mt.exe -nologo -inputresource:out\obj\Dockadia.exe;#1 -out:out\obj\Dockadia.embedded.manifest
 if errorlevel 1 goto failed
 move /y out\obj\Dockadia.exe out\Dockadia.exe >nul
 :failed

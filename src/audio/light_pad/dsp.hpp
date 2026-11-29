@@ -1,5 +1,4 @@
 #pragma once
-// Original Dockadia DSP promoted from the approved research implementation.
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -14,7 +13,7 @@ inline constexpr unsigned SampleRate = 24000, HopSize = 256;
 }
 namespace dockadia::audio::dsp {
 constexpr double Dt = double(HopSize) / SampleRate;
-constexpr unsigned ShortSize = 1024, LongSize = 2048;
+constexpr unsigned ShortSize = 1024;
 constexpr float Floor = 0.000025f, Epsilon = 1e-20f;
 constexpr float Pi = std::numbers::pi_v<float>;
 inline float Clamp(float value, float lo = 0.f, float hi = 1.f) {
@@ -22,9 +21,6 @@ inline float Clamp(float value, float lo = 0.f, float hi = 1.f) {
 }
 inline float Follow(float old, float target, float rise, float fall) {
     return old + (target - old) * static_cast<float>(1. - std::exp(-Dt / (target > old ? rise : fall)));
-}
-inline float Semitones(float to, float from) {
-    return 12.f * std::log2(std::max(to, 1.f) / std::max(from, 1.f));
 }
 inline float Median(float *first, unsigned count) {
     std::nth_element(first, first + count / 2, first + count);
@@ -49,11 +45,11 @@ class Spectrum {
             roots_[i] = std::polar(1.f, -2.f * Pi * float(i) / float(n));
         scale_ = 1.f / (float(n) * energy);
     }
-    void Compute(const std::array<std::array<float, 2>, LongSize> &ring, unsigned cursor) {
+    void Compute(const std::array<std::array<float, 2>, ShortSize> &ring, unsigned cursor) {
         std::fill(power.begin(), power.end(), 0.f);
         for (unsigned channel = 0; channel < 2; ++channel) {
             for (unsigned i = 0; i < size_; ++i) {
-                const unsigned index = (cursor + LongSize - size_ + i) % LongSize;
+                const unsigned index = (cursor + ShortSize - size_ + i) % ShortSize;
                 work_[reverse_[i]] = {ring[index][channel] * window_[i], 0.f};
             }
             for (unsigned length = 2; length <= size_; length *= 2) {

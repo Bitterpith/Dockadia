@@ -67,7 +67,7 @@ class SpectrumConditioner {
 class CurvePicker {
   public:
     explicit CurvePicker(float threshold) : threshold_(threshold) {}
-    std::optional<Candidate> Push(float value, const Profile &profile, double now, unsigned evidence, bool audible) {
+    std::optional<Candidate> Push(float value, const Profile &profile, double now, bool audible) {
         const float smooth = .25f * olderRaw_ + .5f * previousRaw_ + .25f * value;
         olderRaw_ = previousRaw_;
         previousRaw_ = value;
@@ -80,7 +80,6 @@ class CurvePicker {
         const float residual = smooth - background;
         const auto centeredProfile = lastInputProfile_;
         lastInputProfile_ = profile;
-        debug_ = {value, background, residual};
         std::optional<Candidate> result;
         if (previousResidual_ > olderResidual_ && previousResidual_ >= residual && previousResidual_ > 1e-4f &&
             audible) {
@@ -88,8 +87,6 @@ class CurvePicker {
                 std::max(0., now - 2 * Dt - double(ShortSize) / SampleRate / 2),
                 now,
                 Clamp(.38f + .25f * std::log1p(previousResidual_ / (previousBackground_ + .001f)), .35f, .95f),
-                Clamp(previousResidual_ / (previousBackground_ + .001f)),
-                evidence,
                 previousProfile_};
         }
         olderResidual_ = previousResidual_;
@@ -98,13 +95,11 @@ class CurvePicker {
         previousProfile_ = centeredProfile;
         return result;
     }
-    CurveObservation Debug() const { return debug_; }
 
   private:
     float threshold_, olderRaw_{}, previousRaw_{}, olderResidual_{}, previousResidual_{}, previousBackground_{};
     std::array<float, 11> history_{};
     Profile previousProfile_, lastInputProfile_;
-    CurveObservation debug_;
 };
 
 enum class ChangeMethod {
@@ -150,10 +145,8 @@ class OnsetDetector {
         // Either stereo channel may carry an isolated attack. The descriptors
         // are combined only within this detector, not across detector types.
         const float value = std::max(changes[0], changes[1]) / float(Bins);
-        return picker_.Push(value, profile, frame.Time(), method_ == ChangeMethod::Magnitude ? 1u : 2u,
-                            frame.rms >= Floor);
+        return picker_.Push(value, profile, frame.Time(), frame.rms >= Floor);
     }
-    CurveObservation Debug() const { return picker_.Debug(); }
 
   private:
     SpectrumConditioner &conditionerByChannel(unsigned c) { return c == 0 ? conditioner_ : other_; }
@@ -164,58 +157,25 @@ class OnsetDetector {
     ComplexFrame previousSpectrum_{}, olderSpectrum_{};
 };
 
-// Owns one identity/time policy for confirmed actions. A later corroborating
-// candidate updates evidence but cannot produce a second public hit.
+// Suppress a second hit when both detectors identify the same onset.
 class ActionResolver {
   public:
-    std::optional<Event> Accept(const Candidate &candidate, std::uint32_t nextId) {
-        if (candidate.profile.growth < .018f)
-            return {};
+    bool Accept(const Candidate &candidate) {
+        if (candidate.profile.growth < .018f) return false;
         for (unsigned i = 0; i < count_; ++i) {
-            auto &old = recent_[i];
+            const auto &old = recent_[i];
             if (std::abs(old.sourceTime - candidate.sourceTime) <= 2 * Dt &&
-                candidate.availableAt - old.availableAt < .080) {
-                old.evidence |= candidate.evidence;
-                ++merged_;
-                return {};
-            }
+                candidate.availableAt - old.availableAt < .080) return false;
         }
-        Event out{nextId,
-                  0,
-                  candidate.evidence,
-                  0,
-                  candidate.sourceTime,
-                  candidate.availableAt,
-                  candidate.strength,
-                  candidate.confidence,
-                  0,
-                  0,
-                  candidate.profile};
-        recent_[cursor_] = out;
+        recent_[cursor_] = {candidate.sourceTime, candidate.availableAt};
         cursor_ = (cursor_ + 1) % recent_.size();
         count_ = std::min(unsigned(recent_.size()), count_ + 1);
-        ++confirmed_;
-        return out;
+        return true;
     }
-    std::uint32_t Related(double sourceTime, float pitchHz) const {
-        const Event *best = nullptr;
-        for (unsigned i = 0; i < count_; ++i) {
-            const auto &event = recent_[i];
-            if (std::abs(event.sourceTime - sourceTime) > .080 || pitchHz <= 0)
-                continue;
-            const float harmonic = std::round(event.profile.centerHz / pitchHz);
-            const bool compatible =
-                harmonic >= 1 && harmonic <= 6 && std::abs(Semitones(event.profile.centerHz, harmonic * pitchHz)) < 3.f;
-            if (compatible && (!best || event.availableAt > best->availableAt))
-                best = &event;
-        }
-        return best ? best->id : 0;
-    }
-    unsigned Merged() const { return merged_; }
-    unsigned Confirmed() const { return confirmed_; }
 
   private:
-    unsigned cursor_{}, count_{}, merged_{}, confirmed_{};
-    std::array<Event, 8> recent_{};
+    struct Timing { double sourceTime, availableAt; };
+    unsigned cursor_{}, count_{};
+    std::array<Timing, 8> recent_{};
 };
 } // namespace dockadia::audio::detector

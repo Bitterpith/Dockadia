@@ -5,7 +5,6 @@
 #include <shellapi.h>
 
 #include "resources.h"
-#include "light_pad_panel.hpp"
 #include "scene_catalog.hpp"
 #include "scene_host.hpp"
 #include "taskbar/background.hpp"
@@ -40,6 +39,7 @@ constexpr auto ScenePreference = L"SelectedScene";
 constexpr UINT SceneGeometryIntervalMs = 500;
 constexpr UINT IdleIntervalMs = 900;
 constexpr ULONGLONG MenuSampleDelayMs = 220;
+constexpr auto MissingComponent = L"缺少任务栏组件。请完整解压 Dockadia 压缩包，再运行 Dockadia.exe。";
 using FrameClock = std::chrono::steady_clock;
 using FrameDeadline = FrameClock::time_point;
 
@@ -64,13 +64,11 @@ std::wstring StartupCommandLine() {
     return L"\"" + std::wstring(path, length) + L"\"";
 }
 
-bool HasStartupRegistration(const std::wstring& command) {
-    if (command.empty()) return false;
+std::wstring RegisteredStartupCommand() {
     wchar_t registered[StartupCommandLimit + 1]{};
     DWORD bytes = sizeof(registered);
     return RegGetValueW(HKEY_CURRENT_USER, StartupPath, StartupValue, RRF_RT_REG_SZ,
-                        nullptr, registered, &bytes) == ERROR_SUCCESS &&
-           CompareStringOrdinal(registered, -1, command.c_str(), -1, TRUE) == CSTR_EQUAL;
+                        nullptr, registered, &bytes) == ERROR_SUCCESS ? registered : L"";
 }
 
 bool SetStartupRegistration(const std::wstring& command, bool enabled) {
@@ -82,6 +80,18 @@ bool SetStartupRegistration(const std::wstring& command, bool enabled) {
     }
     const auto result = RegDeleteKeyValueW(HKEY_CURRENT_USER, StartupPath, StartupValue);
     return result == ERROR_SUCCESS || result == ERROR_FILE_NOT_FOUND;
+}
+
+void RepairMovedStartupRegistration() {
+    const auto registered = RegisteredStartupCommand();
+    if (registered.size() <= 2 || registered.front() != L'"' ||
+        registered.find(L'"', 1) != registered.size() - 1) return;
+
+    const auto oldPath = registered.substr(1, registered.size() - 2);
+    if (GetFileAttributesW(oldPath.c_str()) != INVALID_FILE_ATTRIBUTES) return;
+    const DWORD error = GetLastError();
+    if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND)
+        SetStartupRegistration(StartupCommandLine(), true);
 }
 
 bool UsesLightTaskbar() {
@@ -143,6 +153,7 @@ struct TaskbarTarget {
     dockadia::TaskbarBackground background;
     dockadia::SceneHost scene;
     FrameDeadline nextFrame{};
+    ULONGLONG unavailableSince{};
 };
 
 std::vector<HWND> TaskbarWindows() {
@@ -169,11 +180,20 @@ public:
     }
 
     void Start(HWND window, HWND tray) {
-        lightPadPanel_.LoadSettings();
         window_ = window;
         tray_ = tray;
         taskbarCreated_ = RegisterWindowMessageW(L"TaskbarCreated");
         AddTrayIcon();
+        if (dockadia::TaskbarComponentMissing()) {
+            auto icon = TrayIcon();
+            icon.uFlags = NIF_INFO;
+            icon.dwInfoFlags = NIIF_WARNING | NIIF_RESPECT_QUIET_TIME;
+            wcscpy_s(icon.szInfoTitle, L"Dockadia");
+            wcscpy_s(icon.szInfo, MissingComponent);
+            Shell_NotifyIconW(NIM_MODIFY, &icon);
+        } else {
+            RepairMovedStartupRegistration();
+        }
         SetInterval(SceneGeometryIntervalMs);
     }
 
@@ -202,6 +222,8 @@ public:
             const bool playing = exposed && !(fading && target.scene.SamplesDesktop());
             const bool running = target.scene.Refresh(target.background, window_, target.window, layout,
                                                        visible, playing, verify);
+            if (!playing || target.scene.IsApplied(target.background)) target.unavailableSince = 0;
+            else if (!target.unavailableSince) target.unavailableSince = now;
             if (!running) target.nextFrame = {};
             else if (glass && changedMonitor && target.monitor == changedMonitor) target.nextFrame = frameNow;
             else if (target.nextFrame == FrameDeadline{})
@@ -261,6 +283,7 @@ public:
             target.background.ReleaseIcon();
             target.scene.Select(std::move(*next++));
             target.nextFrame = {};
+            target.unavailableSince = 0;
         }
         selectedScene_ = index;
         selected_ = true;
@@ -272,8 +295,6 @@ public:
     void TrayClick(LPARAM event) {
         if (menuOpen_) return;
         if (event == WM_LBUTTONUP) {
-            if (selected_ && dockadia::SceneCatalog()[selectedScene_].command == L"--beat-grid" && lightPadPanel_.Show())
-                return;
             POINT cursor{};
             GetCursorPos(&cursor);
             const auto monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONULL);
@@ -305,7 +326,6 @@ public:
     }
 
     HANDLE SceneFrameTimer() const { return preciseTimerRunning_ ? preciseTimer_ : nullptr; }
-    bool HandlePanelMessage(MSG& message) const { return lightPadPanel_.HandleMessage(message); }
 
     void ShowTrayMenu() {
         const auto menu = CreatePopupMenu();
@@ -321,8 +341,19 @@ public:
         const UINT selected = SceneCommand + static_cast<UINT>(selectedScene_);
         CheckMenuRadioItem(menu, selected, selected, selected, MF_BYCOMMAND);
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        const auto now = GetTickCount64();
+        const wchar_t* notice = nullptr;
+        if (dockadia::TaskbarComponentMissing()) notice = MissingComponent;
+        else if (std::ranges::any_of(targets_, [now](const auto& target) {
+            return target.unavailableSince && now - target.unavailableSince >= 5000;
+        })) notice = L"暂时无法应用主题";
+        if (notice) {
+            AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, notice);
+            AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        }
         const auto startupCommand = StartupCommandLine();
-        const bool startupEnabled = HasStartupRegistration(startupCommand);
+        const bool startupEnabled = !startupCommand.empty() &&
+            CompareStringOrdinal(RegisteredStartupCommand().c_str(), -1, startupCommand.c_str(), -1, TRUE) == CSTR_EQUAL;
         AppendMenuW(menu, MF_STRING | (startupEnabled ? MF_CHECKED : MF_UNCHECKED) |
                     (startupCommand.empty() ? MF_GRAYED : MF_ENABLED), StartupMenuCommand, L"开机自启动");
         AppendMenuW(menu, MF_STRING, ExitCommand, L"退出");
@@ -361,7 +392,6 @@ public:
     }
 
     void Stop() {
-        lightPadPanel_.Close();
         selected_ = false;
         if (menuOpen_) EndMenu();
         CancelFrameTimer();
@@ -460,7 +490,6 @@ private:
     }
 
     HWND window_{};
-    dockadia::LightPadPanel lightPadPanel_;
     HWND tray_{};
     HWND foreground_{};
     UINT taskbarCreated_{};
@@ -625,10 +654,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command, int) {
         MSG message{};
         if (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
             if (message.message == WM_QUIT) break;
-            if (!preview.HandlePanelMessage(message)) {
-                TranslateMessage(&message);
-                DispatchMessageW(&message);
-            }
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
         }
         const auto timer = preview.SceneFrameTimer();
         const auto ready = MsgWaitForMultipleObjectsEx(timer ? 1 : 0, timer ? &timer : nullptr, INFINITE,

@@ -54,7 +54,6 @@ public:
     virtual bool SamplesDesktop() const { return false; }
     virtual bool RestoreStaticOnPause() const { return false; }
     virtual void SetPlaying(bool) {}
-    virtual void SetLightAnimations(bool) {}
     virtual void SetLayout(const SceneLayout&) {}
     virtual void SetIconAccess(TaskbarIconAccess*) {}
     // Return true when the animation changed the pixels behind the taskbar controls.

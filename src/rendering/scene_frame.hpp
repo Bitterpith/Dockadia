@@ -9,7 +9,6 @@ namespace dockadia {
 inline constexpr float SceneHeight = 48.f;
 inline constexpr unsigned MaxSceneTextures = 16;
 inline constexpr unsigned MaxSceneSprites = 32;
-inline constexpr unsigned MaxSceneLights = 24;
 
 struct SceneSprite {
     std::uint32_t texture, sourceX, sourceY, sourceWidth, sourceHeight, flip;
@@ -27,20 +26,6 @@ struct TaskbarIconCue {
     bool operator==(const TaskbarIconCue&) const = default;
 };
 
-enum class SceneLightKind : std::uint32_t { Beat, Idle };
-
-inline constexpr unsigned SceneLightDurationMs(SceneLightKind kind) {
-    return kind == SceneLightKind::Idle ? 1050u : 430u;
-}
-
-struct SceneLight {
-    std::uint64_t started{};
-    float x{}, y{};
-    std::uint32_t color{};
-    SceneLightKind kind{};
-    bool operator==(const SceneLight&) const = default;
-};
-
 struct SceneFrame {
     float width{};
     std::uint32_t count{};
@@ -48,9 +33,6 @@ struct SceneFrame {
     TaskbarIconCue icon{};
     // The last foregroundCount sprites are composited above the taskbar controls.
     std::uint32_t foregroundCount{};
-    // A sparse set of lights using the alpha mask in texture slot zero.
-    float lightSize{};
-    std::array<SceneLight, MaxSceneLights> lights{};
 };
 
 struct SpriteClip {

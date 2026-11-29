@@ -21,6 +21,9 @@ public:
     void ResetFrameClock() { lastTick_.reset(); }
     bool Interact() { return playing_ && scene_->Interact(); }
     bool SamplesDesktop() const { return scene_ && scene_->SamplesDesktop(); }
+    bool IsApplied(const TaskbarBackground& background) const {
+        return background.HasSurface(generation_) && texturesReady_;
+    }
 
 private:
     void SetPlaying(bool playing);

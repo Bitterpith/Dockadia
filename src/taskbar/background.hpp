@@ -12,10 +12,11 @@
 
 namespace dockadia {
 
+bool TaskbarComponentMissing();
+
 class TaskbarBackground : public TaskbarIconAccess {
 public:
     bool Connect(HWND taskbar, HWND owner);
-    bool SupportsLightAnimations() const { return !legacyBridge_; }
     bool HasSurface(std::uint32_t scene) const { return surface_ && surface_.Info().scene == scene; }
     bool MatchesSurface(std::uint64_t id) const { return surface_ && surface_.Info().id == id; }
     bool HasSize(int width, int height) const;

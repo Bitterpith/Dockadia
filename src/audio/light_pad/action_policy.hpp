@@ -5,14 +5,11 @@
 
 namespace dockadia::audio {
 
-// Perceptual selection is separate from physical onset detection. The right
-// hand splice consumes HPR body/detail, so the unused melodic pitch observer
-// is deliberately not run by the application.
 class HeavyActionPolicy {
   public:
     void Advance() { level_ *= std::exp(-float(dsp::Dt) / .16f); }
 
-    std::optional<PadEvent> Select(const detector::Event &event) {
+    std::optional<PadEvent> Select(const detector::Candidate &event) {
         const auto &parts = event.profile.parts;
         if (parts[0] < std::max(parts[1], parts[2]))
             return {};

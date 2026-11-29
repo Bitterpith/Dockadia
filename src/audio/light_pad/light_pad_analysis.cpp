@@ -30,10 +30,8 @@ struct LightPadAnalysis::Impl {
         if (!std::isfinite(right))
             right = 0;
         ring[cursor] = {left, right};
-        hop[hopCursor * 2] = left;
-        hop[hopCursor * 2 + 1] = right;
         hopEnergy += left * left + right * right;
-        cursor = (cursor + 1) % dsp::LongSize;
+        cursor = (cursor + 1) % dsp::ShortSize;
         ++samples;
         if (++hopCursor != HopSize)
             return;
@@ -49,17 +47,13 @@ struct LightPadAnalysis::Impl {
         frame.time = double(samples) / SampleRate;
         frame.rms = std::sqrt(hopEnergy / (HopSize * 2));
         hopEnergy = 0;
-        const detector::SignalFrame input{hop, complex, power, samples, frame.rms};
+        const detector::SignalFrame input{complex, samples, frame.rms};
         const auto profile = evidence.Observe(power);
         policy.Advance();
         const auto confirm = [&](const std::optional<detector::Candidate> &candidate) {
-            if (!candidate)
+            if (!candidate || !resolver.Accept(*candidate))
                 return;
-            const auto event = resolver.Accept(*candidate, actionSerial + 1);
-            if (!event)
-                return;
-            ++actionSerial;
-            if (const auto selected = policy.Select(*event))
+            if (const auto selected = policy.Select(*candidate))
                 Append(*selected);
         };
         // Both independent onset paths see the same unmodified short frame.
@@ -93,10 +87,9 @@ struct LightPadAnalysis::Impl {
     CausalHpr hpr;
     HprEventClock clock;
     LightPadFrame frame;
-    std::array<std::array<float, 2>, dsp::LongSize> ring{};
-    std::array<float, HopSize * 2> hop{};
+    std::array<std::array<float, 2>, dsp::ShortSize> ring{};
     std::uint64_t samples{}, serial{};
-    unsigned cursor{}, hopCursor{}, actionSerial{};
+    unsigned cursor{}, hopCursor{};
     float hopEnergy{};
 };
 

@@ -45,17 +45,18 @@ DWORD WINAPI Connect(void* data) {
                                                    endpoint.path, BackgroundSiteId, nullptr));
 }
 
-bool AttachToExplorer(DWORD explorer) {
+std::wstring ComponentPath() {
     std::wstring path(32768, L'\0');
     const DWORD length = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
-    if (!length || length == path.size()) return false;
+    if (!length || length == path.size()) return {};
     path.resize(length);
     path.replace(path.find_last_of(L'\\') + 1, std::wstring::npos, BackgroundModule);
-    if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
-        OutputDebugStringW(L"Dockadia: missing taskbar scene extension\n");
-        return false;
-    }
+    return path;
+}
 
+bool AttachToExplorer(DWORD explorer) {
+    const auto path = ComponentPath();
+    if (path.empty() || GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
     const HMODULE xaml = LoadLibraryExW(L"Windows.UI.Xaml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!xaml) return false;
     bool attached = false;
@@ -130,6 +131,15 @@ void EnsureAttached(DWORD explorer) {
 }
 
 std::uint64_t nextSurfaceId{};
+}
+
+bool TaskbarComponentMissing() {
+    const auto path = ComponentPath();
+    if (path.empty()) return false;
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+    if (attributes != INVALID_FILE_ATTRIBUTES) return (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    const DWORD error = GetLastError();
+    return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
 }
 
 bool TaskbarBackground::Connect(HWND taskbar, HWND owner) {

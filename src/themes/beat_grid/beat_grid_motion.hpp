@@ -2,7 +2,6 @@
 
 #include "audio/light_pad/light_pad_analysis.hpp"
 #include "beat_grid_geometry.hpp"
-#include "beat_grid_settings.hpp"
 
 #include <algorithm>
 #include <array>
@@ -29,7 +28,7 @@ public:
         return geometry_;
     }
 
-    void Advance(const audio::LightPadFrame& frame, double now, float dt, const PadTuning& tuning = {}) {
+    void Advance(const audio::LightPadFrame& frame, double now, float dt) {
         if (field_.empty()) return;
         if (frame.generation && frame.generation != generation_) {
             Configure(geometry_.columns);
@@ -51,7 +50,6 @@ public:
             auto& lane = lanes_[role];
             if (!lane.hits) lane.from = static_cast<float>(lane.column = geometry_.Anchor(role, event.position));
 
-            // Wider spacing between moves than the web's 3/1/2 mixed cadence.
             constexpr std::array moveEvery{5u, 3u, 4u};
             if (++lane.hits % moveEvery[role] == 0) {
                 const auto [low, high] = geometry_.Bounds(role);
@@ -66,7 +64,7 @@ public:
             pulses_.push_back({event.time, lane.column, role, std::clamp(event.strength, 0.f, 1.f), ripple});
         }
         std::erase_if(pulses_, [this](const Pulse& pulse) { return time_ - pulse.time > TailSeconds; });
-        Sample(tuning);
+        Sample();
     }
 
     const std::vector<LightColumn>& Field() const { return field_; }
@@ -98,12 +96,12 @@ private:
     }
 
     void SpreadWave(const Pulse& pulse, float age, float attack, float core, float amount) {
-        // Measure the web shell in reference columns, then scale to the bar.
+        // Measure the ripple in reference columns, then scale to the bar.
         constexpr float full = .08f * PadGeometry::ReferenceColumns;
-        constexpr std::array webReach{full, 3.5f, 2.25f};
+        constexpr std::array baseReach{full, 3.5f, 2.25f};
         constexpr std::array duration{.65f, .78f, .34f};
         const unsigned role = pulse.role;
-        const float reach = 1.5f * webReach[role];
+        const float reach = 1.5f * baseReach[role];
         const float radius = .18f + reach * age / duration[role];
         const float edge = std::clamp((reach + 1.f - radius) / (1.f + .10f * reach), 0.f, 1.f);
         const float strength = (role == Detail ? .23f : .25f) * pulse.strength * attack *
@@ -153,11 +151,11 @@ private:
         }
     }
 
-    void Sample(const PadTuning& tuning) {
+    void Sample() {
         std::fill(field_.begin(), field_.end(), LightColumn{});
         std::fill(strongestWave_.begin(), strongestWave_.end(), std::array<float, 3>{});
-        const float brightness = .01f * tuning.brightness;
-        const float softGlow = .01f * tuning.waveGlow;
+        constexpr float brightness = 2.5f;
+        constexpr float softGlow = 1.85f;
 
         field_[lanes_[0].column].levels[0] = .035f * lanes_[0].level * softGlow;
         field_[lanes_[Detail].column].levels[Detail] = .025f * lanes_[Detail].level * softGlow;
@@ -184,12 +182,10 @@ private:
             const float visible = brightness * core;
             light.levels[pulse.role] += visible;
             light.core[pulse.role] += visible;
-            if (softGlow > 0.f) {
-                SpreadWave(pulse, age, attack, core, softGlow);
-                if (pulse.ripple) SpreadDiffuse(pulse, age);
-            }
+            SpreadWave(pulse, age, attack, core, softGlow);
+            if (pulse.ripple) SpreadDiffuse(pulse, age);
         }
-        if (softGlow > 0.f) BlendWaveTails();
+        BlendWaveTails();
     }
 
     PadGeometry geometry_;
