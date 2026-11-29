@@ -1,0 +1,5 @@
+#include "resources.h"
+
+IDR_WATERCOLOR_WATER RCDATA "assets\\themes\\watercolor-aquarium\\production\\water.png"
+IDR_WATERCOLOR_SPRITES RCDATA "assets\\themes\\watercolor-aquarium\\production\\sprites.png"
+IDR_WATERCOLOR_CLIPS RCDATA "assets\\themes\\watercolor-aquarium\\production\\runtime-atlas.png"

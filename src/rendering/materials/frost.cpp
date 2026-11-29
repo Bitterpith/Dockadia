@@ -248,7 +248,3 @@ void GlassMaterial::PaintLiquid(std::span<std::uint32_t> output, int width, int 
     }
 }
 
-void GlassMaterial::Reset() {
-    width_ = 0;
-    height_ = 0;
-}

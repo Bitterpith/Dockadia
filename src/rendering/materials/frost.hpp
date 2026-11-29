@@ -10,7 +10,6 @@ class GlassMaterial {
 public:
     bool Update(std::span<const std::uint32_t> sample, int width, int height, bool light, GlassStyle style);
     void Paint(std::span<std::uint32_t> output, int width, int height, bool light);
-    void Reset();
 
 private:
     void PaintFrosted(std::span<std::uint32_t> output, int width, int height, bool light);

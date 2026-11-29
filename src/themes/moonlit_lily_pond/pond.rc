@@ -1,0 +1,4 @@
+#include "resources.h"
+
+IDR_POND_BED RCDATA "assets\\themes\\moonlit-lily-pond\\runtime\\bed.png"
+IDR_POND_PARTS RCDATA "assets\\themes\\moonlit-lily-pond\\runtime\\sprites.png"
