@@ -366,7 +366,8 @@ std::optional<PageColors> PagePaletteSampler::Update(const SceneLayout& layout) 
     const auto foreground = GetForegroundWindow();
     if (foreground != foreground_) {
         foreground_ = foreground;
-        nextSample_ = now + 125;
+        // Let the foreground animation settle without bringing a scheduled capture forward.
+        nextSample_ = std::max(nextSample_, now + 300);
     }
     if (now < nextSample_ || now < holdUntil_) return std::nullopt;
     nextSample_ = now + 550;
