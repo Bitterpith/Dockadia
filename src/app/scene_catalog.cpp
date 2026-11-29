@@ -65,7 +65,7 @@ std::unique_ptr<Scene> MakeAquarium() { return std::make_unique<AquariumScene>()
 std::unique_ptr<Scene> MakePond() { return std::make_unique<PondScene>(); }
 
 constexpr SceneEntry Catalog[]{
-    {L"--mist-glow", L"线", MakeMistGlow, 0},
+    {L"--mist-glow", L"流光", MakeMistGlow, 0},
     {L"--beat-grid", L"打击垫", MakeBeatGrid, 6},
     {L"--frosted", L"毛玻璃", MakeFrostedGlass, 1, true},
     {L"--liquid", L"液态玻璃", MakeLiquidGlass, 2, true},
