@@ -3,6 +3,12 @@
 #include "background.hpp"
 
 #include <xamlom.h>
+#include <appmodel.h>
+#include <winrt/Windows.Storage.h>
+
+#include <array>
+#include <filesystem>
+#include <fstream>
 
 #include <atomic>
 #include <cstddef>
@@ -54,8 +60,55 @@ std::wstring ComponentPath() {
     return path;
 }
 
+bool SameComponent(const std::filesystem::path& original, const std::filesystem::path& cached) {
+    std::ifstream source(original, std::ios::binary), copy(cached, std::ios::binary);
+    if (!source || !copy) return false;
+
+    std::array<char, 16384> a, b;
+    do {
+        source.read(a.data(), a.size());
+        copy.read(b.data(), b.size());
+        if (source.bad() || copy.bad() || source.gcount() != copy.gcount() ||
+            std::memcmp(a.data(), b.data(), static_cast<std::size_t>(source.gcount())) != 0) return false;
+    } while (!source.eof() && !copy.eof());
+    return source.eof() && copy.eof();
+}
+
+std::wstring LoadableComponentPath() {
+    const auto original = ComponentPath();
+    if (original.empty()) return {};
+
+    UINT32 length{};
+    const LONG status = GetCurrentPackageFullName(&length, nullptr);
+    if (status == APPMODEL_ERROR_NO_PACKAGE) return original;
+    if (status != ERROR_INSUFFICIENT_BUFFER) return {};
+    std::wstring package(length, L'\0');
+    if (GetCurrentPackageFullName(&length, package.data()) != ERROR_SUCCESS) return {};
+    package.resize(length - 1);
+
+    // Explorer loads the packaged component from a version-specific application cache.
+    const auto cache = winrt::Windows::Storage::ApplicationData::Current().LocalCacheFolder().Path();
+    const auto directory = std::filesystem::path(cache.c_str()) / L"Taskbar" / package;
+    std::filesystem::create_directories(directory);
+    const auto target = directory / BackgroundModule;
+    if (SameComponent(original, target)) return target.wstring();
+
+    // Publish a complete copy even if a previous launch was interrupted.
+    GUID id{};
+    if (FAILED(CoCreateGuid(&id))) return {};
+    wchar_t uniqueName[40]{};
+    if (!StringFromGUID2(id, uniqueName, 40)) return {};
+    const auto temp = directory / uniqueName;
+    if (!CopyFileW(original.c_str(), temp.c_str(), TRUE)) return {};
+    if (!MoveFileExW(temp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileW(temp.c_str());
+        if (!SameComponent(original, target)) return {};
+    }
+    return target.wstring();
+}
+
 bool AttachToExplorer(DWORD explorer) {
-    const auto path = ComponentPath();
+    const auto path = LoadableComponentPath();
     if (path.empty() || GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
     const HMODULE xaml = LoadLibraryExW(L"Windows.UI.Xaml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!xaml) return false;

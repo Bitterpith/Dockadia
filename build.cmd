@@ -47,7 +47,7 @@ cl /nologo /std:c++20 /O2 /W4 /WX /utf-8 /EHsc /MT /DUNICODE /D_UNICODE /Isrc /F
     src\themes\beat_grid\beat_grid.cpp ^
     out\obj\app.res out\obj\watercolor.res out\obj\pond.res out\obj\cat.res out\obj\janitor.res ^
     /link /SUBSYSTEM:WINDOWS /MANIFEST:EMBED user32.lib gdi32.lib dwmapi.lib shell32.lib advapi32.lib ^
-    ole32.lib oleaut32.lib windowscodecs.lib mmdevapi.lib
+    ole32.lib oleaut32.lib windowscodecs.lib mmdevapi.lib windowsapp.lib
 if errorlevel 1 goto failed
 mt.exe -nologo -inputresource:out\obj\Dockadia.exe;#1 -out:out\obj\Dockadia.embedded.manifest
 if errorlevel 1 goto failed
