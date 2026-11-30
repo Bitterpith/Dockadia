@@ -53,7 +53,7 @@ inline MaterialColors MakeMaterial(ColumnPalette colors) {
     const auto color = [&](float lightness, float saturation) {
         return ToPixel({lightness, saturation * hue.a, saturation * hue.b});
     };
-    const float relief = std::lerp(.052f, -.089f, pale);
+    const float relief = std::lerp(.052f, -.040f, pale);
     // Shade just the lip of the rounded face through the crossover of light
     // and dark relief, where the face and seam would otherwise merge.
     const float lip = .032f * (1.f - Ease(std::abs(relief) / .053f));

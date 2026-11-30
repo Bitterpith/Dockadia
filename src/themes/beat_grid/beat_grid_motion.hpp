@@ -7,6 +7,7 @@
 #include <array>
 #include <cmath>
 #include <vector>
+#include <span>
 
 namespace dockadia::beat_grid {
 
@@ -28,7 +29,7 @@ public:
         return geometry_;
     }
 
-    void Advance(const audio::LightPadFrame& frame, double now, float dt) {
+    void Advance(const audio::LightPadFrame& frame, double now, float dt, std::span<const float> paleColumns = {}) {
         if (field_.empty()) return;
         if (frame.generation && frame.generation != generation_) {
             Configure(geometry_.columns);
@@ -64,7 +65,7 @@ public:
             pulses_.push_back({event.time, lane.column, role, std::clamp(event.strength, 0.f, 1.f), ripple});
         }
         std::erase_if(pulses_, [this](const Pulse& pulse) { return time_ - pulse.time > TailSeconds; });
-        Sample();
+        Sample(paleColumns);
     }
 
     const std::vector<LightColumn>& Field() const { return field_; }
@@ -95,7 +96,7 @@ private:
         strongest = std::max(strongest, value);
     }
 
-    void SpreadWave(const Pulse& pulse, float age, float attack, float core, float amount) {
+    void SpreadWave(const Pulse& pulse, float age, float attack, float core, float amount, std::span<const float> paleColumns) {
         // Measure the ripple in reference columns, then scale to the bar.
         constexpr float full = .08f * PadGeometry::ReferenceColumns;
         constexpr std::array baseReach{full, 3.5f, 2.25f};
@@ -115,7 +116,10 @@ private:
              c <= std::min(geometry_.columns - 1, pulse.column + extent); ++c) {
             const int distance = std::abs(c - pulse.column);
             const float shell = (distance / scale - radius) / (role == Detail ? .62f : .83f);
-            const float ripple = shellVisible ? strength * std::exp(-.5f * shell * shell) : 0.f;
+            // Narrow only the trailing flank after the crest has passed this pad.
+            const float tail = std::max(0.f, -shell - .65f);
+            const float damping = paleColumns.empty() ? 0.f : paleColumns[c];
+            const float ripple = shellVisible ? strength * std::exp(-.5f * shell * shell - damping * tail * tail) : 0.f;
             AddWave(c, role, amount * (ripple + (distance == 1 ? shoulder : 0.f)));
         }
     }
@@ -151,7 +155,7 @@ private:
         }
     }
 
-    void Sample() {
+    void Sample(std::span<const float> paleColumns) {
         std::fill(field_.begin(), field_.end(), LightColumn{});
         std::fill(strongestWave_.begin(), strongestWave_.end(), std::array<float, 3>{});
         constexpr float brightness = 2.5f;
@@ -182,7 +186,7 @@ private:
             const float visible = brightness * core;
             light.levels[pulse.role] += visible;
             light.core[pulse.role] += visible;
-            SpreadWave(pulse, age, attack, core, softGlow);
+            SpreadWave(pulse, age, attack, core, softGlow, paleColumns);
             if (pulse.ripple) SpreadDiffuse(pulse, age);
         }
         BlendWaveTails();

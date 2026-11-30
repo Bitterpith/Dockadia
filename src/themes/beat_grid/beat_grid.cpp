@@ -74,6 +74,7 @@ public:
         halfY_ = (remainingY & 1) * .5f;
         BuildPadMask();
         paints_.assign(columns_, {});
+        paleColumns_.resize(columns_);
         paletteFrom_.resize(columns_);
         gap_.resize(width_);
         join_.resize(width_);
@@ -206,6 +207,7 @@ private:
             paint.padFace = InterpolatePixel(material.face, material.gap, backgroundShare);
             paint.padRim = InterpolatePixel(material.rim, material.gap, backgroundShare);
             paint.emission = MakeGlowColors(colors, paint.padFace);
+            paleColumns_[column] = Ease((colors.surface.l - .60f) / .20f);
         }
         if (changed) {
             for (int x = 0; x < width_; ++x) {
@@ -305,7 +307,9 @@ private:
             const auto& colors = paint.emission;
             const unsigned region = paint.ambientRegion;
             const float local = std::lerp(ambientLevels_[region], ambientLevels_[region + 1], paint.ambientBlend);
-            const auto washOpacity = Weight(wash * (.45f + .24f * local + .17f * light.diffuse));
+            const float pale = Ease((paint.colors.surface.l - .60f) / .20f);
+            const float regionWash = std::lerp(.45f + .24f * local, .16f + .78f * local, pale);
+            const auto washOpacity = Weight(wash * (regionWash + .17f * light.diffuse));
             const auto washColor = InterpolatePixel(colors.wash, colors.body, Weight(.84f * light.diffuse * washGain));
             const auto background = WithAmbient({}, washColor, washOpacity);
             const auto playing = WithAmbient(LocalGlow(colors, level, core, wave), washColor, washOpacity);
@@ -348,7 +352,7 @@ private:
     void AdvanceAudio(float dt, std::uint64_t now) {
         const auto sample = audio_.LightPadLevels();
         const double time = sample.generation ? sample.time + std::min(.18, double(now - sample.sampledAtMs) / 1000.) : motion_.Time() + dt;
-        motion_.Advance(sample, time, dt);
+        motion_.Advance(sample, time, dt, paleColumns_);
         const float target = sample.rms > .000025f ? 1.f : 0.f;
         opening_ += (target - opening_) * (1.f - std::exp(-dt / (target > opening_ ? .08f : .35f)));
         // The overall level leaves a colour floor between beats. Each region
@@ -378,6 +382,7 @@ private:
     float paletteTime_{PageColorTransitionSeconds};
     std::vector<PadPixel> padMask_;
     std::vector<ColumnPaint> paints_;
+    std::vector<float> paleColumns_;
     std::vector<ColumnPalette> paletteFrom_;
     std::vector<std::uint32_t> gap_, join_, base_, pixels_;
     PadMotion motion_;
