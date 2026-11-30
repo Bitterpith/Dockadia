@@ -3,6 +3,9 @@
 #include <windows.h>
 #include <dwmapi.h>
 #include <shellapi.h>
+#include <appmodel.h>
+#include <winrt/Windows.ApplicationModel.h>
+#include <winrt/Windows.Foundation.h>
 
 #include "resources.h"
 #include "scene_catalog.hpp"
@@ -39,7 +42,7 @@ constexpr auto ScenePreference = L"SelectedScene";
 constexpr UINT SceneGeometryIntervalMs = 500;
 constexpr UINT IdleIntervalMs = 900;
 constexpr ULONGLONG MenuSampleDelayMs = 220;
-constexpr auto MissingComponent = L"缺少任务栏组件。请完整解压 Dockadia 压缩包，再运行 Dockadia.exe。";
+constexpr auto PortableMissingComponent = L"缺少任务栏组件。请完整解压 Dockadia 压缩包，再运行 Dockadia.exe。";
 using FrameClock = std::chrono::steady_clock;
 using FrameDeadline = FrameClock::time_point;
 
@@ -55,6 +58,26 @@ void WriteScenePreference(std::wstring_view command) {
     const std::wstring value(command);
     const auto bytes = static_cast<DWORD>((value.size() + 1) * sizeof(wchar_t));
     RegSetKeyValueW(HKEY_CURRENT_USER, PreferencesPath, ScenePreference, REG_SZ, value.c_str(), bytes);
+}
+
+using winrt::Windows::ApplicationModel::StartupTask;
+using winrt::Windows::ApplicationModel::StartupTaskState;
+
+bool HasPackageIdentity() {
+    UINT32 length{};
+    return GetCurrentPackageFullName(&length, nullptr) != APPMODEL_ERROR_NO_PACKAGE;
+}
+
+winrt::fire_and_forget ChangePackagedStartup(StartupTask task, bool enable) {
+    try {
+        if (!enable) {
+            task.Disable();
+            co_return;
+        }
+        const auto state = co_await task.RequestEnableAsync();
+        if (state == StartupTaskState::Enabled || state == StartupTaskState::EnabledByPolicy) co_return;
+    } catch (const winrt::hresult_error&) {}
+    MessageBoxW(nullptr, L"无法更改开机自启动设置。", L"Dockadia", MB_OK | MB_ICONWARNING);
 }
 
 std::wstring StartupCommandLine() {
@@ -179,6 +202,14 @@ public:
         if (preciseTimer_) CloseHandle(preciseTimer_);
     }
 
+    const bool packaged_ = HasPackageIdentity();
+    winrt::Windows::Foundation::IAsyncOperation<StartupTask> pendingStartupTask_{nullptr};
+    StartupTask startupTask_{nullptr};
+
+    const wchar_t* MissingComponentNotice() const {
+        return packaged_ ? L"缺少任务栏组件，请重新安装 Dockadia。" : PortableMissingComponent;
+    }
+
     void Start(HWND window, HWND tray) {
         window_ = window;
         tray_ = tray;
@@ -189,10 +220,15 @@ public:
             icon.uFlags = NIF_INFO;
             icon.dwInfoFlags = NIIF_WARNING | NIIF_RESPECT_QUIET_TIME;
             wcscpy_s(icon.szInfoTitle, L"Dockadia");
-            wcscpy_s(icon.szInfo, MissingComponent);
+            wcscpy_s(icon.szInfo, MissingComponentNotice());
             Shell_NotifyIconW(NIM_MODIFY, &icon);
         } else {
-            RepairMovedStartupRegistration();
+            if (packaged_) {
+                try { pendingStartupTask_ = StartupTask::GetAsync(L"DockadiaStartup"); }
+                catch (const winrt::hresult_error&) {}
+            } else {
+                RepairMovedStartupRegistration();
+            }
         }
         SetInterval(SceneGeometryIntervalMs);
     }
@@ -343,7 +379,7 @@ public:
         AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         const auto now = GetTickCount64();
         const wchar_t* notice = nullptr;
-        if (dockadia::TaskbarComponentMissing()) notice = MissingComponent;
+        if (dockadia::TaskbarComponentMissing()) notice = MissingComponentNotice();
         else if (std::ranges::any_of(targets_, [now](const auto& target) {
             return target.unavailableSince && now - target.unavailableSince >= 5000;
         })) notice = L"暂时无法应用主题";
@@ -351,11 +387,30 @@ public:
             AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, notice);
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         }
-        const auto startupCommand = StartupCommandLine();
-        const bool startupEnabled = !startupCommand.empty() &&
-            CompareStringOrdinal(RegisteredStartupCommand().c_str(), -1, startupCommand.c_str(), -1, TRUE) == CSTR_EQUAL;
+        StartupTask task{nullptr};
+        bool startupEnabled = false, startupAvailable = false;
+        std::wstring startupCommand;
+        if (packaged_) {
+            try {
+                if (pendingStartupTask_ && pendingStartupTask_.Status() == winrt::Windows::Foundation::AsyncStatus::Completed) {
+                    startupTask_ = pendingStartupTask_.GetResults();
+                    pendingStartupTask_ = nullptr;
+                }
+                task = startupTask_;
+                if (task) {
+                    const auto state = task.State();
+                    startupEnabled = state == StartupTaskState::Enabled || state == StartupTaskState::EnabledByPolicy;
+                    startupAvailable = state == StartupTaskState::Enabled || state == StartupTaskState::Disabled;
+                }
+            } catch (const winrt::hresult_error&) {}
+        } else {
+            startupCommand = StartupCommandLine();
+            startupAvailable = !startupCommand.empty();
+            startupEnabled = startupAvailable && CompareStringOrdinal(RegisteredStartupCommand().c_str(), -1,
+                startupCommand.c_str(), -1, TRUE) == CSTR_EQUAL;
+        }
         AppendMenuW(menu, MF_STRING | (startupEnabled ? MF_CHECKED : MF_UNCHECKED) |
-                    (startupCommand.empty() ? MF_GRAYED : MF_ENABLED), StartupMenuCommand, L"开机自启动");
+                    (startupAvailable ? MF_ENABLED : MF_GRAYED), StartupMenuCommand, L"开机自启动");
         AppendMenuW(menu, MF_STRING, ExitCommand, L"退出");
         POINT cursor{};
         GetCursorPos(&cursor);
@@ -381,7 +436,9 @@ public:
         }
         switch (command) {
         case StartupMenuCommand:
-            if (!SetStartupRegistration(startupCommand, !startupEnabled)) {
+            if (packaged_) {
+                if (task && startupAvailable) ChangePackagedStartup(task, !startupEnabled);
+            } else if (!SetStartupRegistration(startupCommand, !startupEnabled)) {
                 MessageBoxW(nullptr, L"无法更改开机自启动设置。", L"Dockadia", MB_OK | MB_ICONWARNING);
             }
             break;
@@ -615,6 +672,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command, int) {
     definition.hIconSm = static_cast<HICON>(LoadImageW(instance, MAKEINTRESOURCEW(IDI_DOCKADIA), IMAGE_ICON,
         GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED));
     definition.lpszClassName = WindowClass;
+    winrt::init_apartment(winrt::apartment_type::single_threaded);
     Preview preview;
     RegisterClassExW(&definition);
     const auto window = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, WindowClass, L"Dockadia", WS_POPUP,
