@@ -40,8 +40,9 @@ std::uint32_t Mix(std::uint32_t a, std::uint32_t b, float amount) {
     return InterpolatePixel(a, b, Weight(amount));
 }
 
-std::uint32_t PageLine(Oklab surface, Oklab accent, float lightness) {
-    auto tint = PageLightTint(surface, accent);
+std::uint32_t PageLine(Oklab surface, float lightness) {
+    const Oklab silver{surface.l, -.006f, -.014f};
+    auto tint = MixOklab(silver, surface, Smooth((Chroma(surface)-.004f)/.022f));
     const auto intensity = Chroma(tint);
     const float scale = intensity > .01f ? std::min(.155f,intensity+.082f*Smooth((intensity-.01f)/.034f))/intensity : 1.f;
     tint.l = lightness;
@@ -199,12 +200,8 @@ void MistWaves::BuildPageColors(const PageColors& page) {
         const auto shaded = std::clamp(surface.l-.32f,.36f,.65f);
         const auto core = std::lerp(bright,shaded,Smooth((surface.l-.56f)/.22f));
         auto& lines = colors_.lines[x];
-        const auto accent = PageAccentAt(page,column.position);
-        lines.idle = PageLine(surface,accent,core);
-        const auto primary = PageLine(surface,page.primary,core);
-        const auto secondary = PageLine(surface,page.secondary,core);
-        for (unsigned i = 0; i < StrandCount; ++i)
-            lines.strands[i] = i < 3 ? primary : secondary;
+        lines.idle = PageLine(surface,core);
+        for (auto& strand : lines.strands) strand = lines.idle;
     }
 }
 

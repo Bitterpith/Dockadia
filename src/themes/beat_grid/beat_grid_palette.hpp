@@ -7,7 +7,7 @@ namespace dockadia::beat_grid {
 inline float Ease(float value) { return PageEase(value); }
 
 struct ColumnPalette {
-    Oklab surface{}, accent{};
+    Oklab surface{};
 };
 
 inline PageColors DefaultPalette(bool darkText) {
@@ -17,7 +17,7 @@ inline PageColors DefaultPalette(bool darkText) {
 }
 
 inline ColumnPalette ColorsAt(const PageColors& page, float position) {
-    if (!page.seam) return {PageSurfaceAt(page, position), PageAccentAt(page, position)};
+    if (!page.seam) return {PageSurfaceAt(page, position)};
 
     const auto& seam = *page.seam;
     const float index = std::clamp(position * seam.size() - .5f, 0.f, static_cast<float>(seam.size() - 1));
@@ -25,20 +25,17 @@ inline ColumnPalette ColorsAt(const PageColors& page, float position) {
     const float t = index - left;
     const float edge = Ease((ColorDistanceSquared(seam[left], seam[left + 1]) - .010f) / .050f);
     const float blend = std::lerp(t, Ease((t - .20f) / .60f), edge);
-    return {MixOklab(seam[left], seam[left + 1], blend), PageAccentAt(page, position)};
+    return {MixOklab(seam[left], seam[left + 1], blend)};
 }
 
 inline ColumnPalette MixPalette(const ColumnPalette& from, const ColumnPalette& to, float fraction) {
-    return {MixOklab(from.surface, to.surface, fraction), MixOklab(from.accent, to.accent, fraction)};
+    return {MixOklab(from.surface, to.surface, fraction)};
 }
 
 inline Oklab EmissionTint(ColumnPalette colors) {
-    // Pastel colours are already useful context. Reserve silver-blue for
-    // nearly neutral areas without a stable page accent.
     const Oklab silver{colors.surface.l, -.006f, -.014f};
-    const float accent = Ease((Chroma(colors.accent) - .023f) / .034f);
     const float local = Ease((Chroma(colors.surface) - .004f) / .022f);
-    return MixOklab(MixOklab(silver, colors.accent, accent), colors.surface, local);
+    return MixOklab(silver, colors.surface, local);
 }
 
 struct MaterialColors {

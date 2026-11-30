@@ -10,7 +10,6 @@ using SeamColors = std::array<Oklab, 12>;
 
 struct PageColors {
     std::array<Oklab, 5> background{};
-    Oklab primary{}, secondary{};
     std::optional<SeamColors> seam;
     bool operator==(const PageColors&) const = default;
 };
@@ -33,16 +32,6 @@ inline Oklab SurfaceAt(const std::array<Oklab, Count>& colors, float position) {
 
 inline Oklab PageSurfaceAt(const PageColors& page, float position) {
     return SurfaceAt(page.background, position);
-}
-
-inline Oklab PageAccentAt(const PageColors& page, float position) {
-    return MixOklab(page.primary, page.secondary, PageEase((position - .25f) / .5f));
-}
-
-inline Oklab PageLightTint(Oklab surface, Oklab accent) {
-    const auto chroma = Chroma(surface);
-    const float mix = Chroma(accent) >= .023f ? .12f + .66f * (1.f - PageEase((chroma - .013f) / .038f)) : 0.f;
-    return MixOklab(surface, accent, mix);
 }
 
 inline float PageColorDelay(float position) {
