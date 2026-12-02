@@ -36,7 +36,6 @@ struct PadGlow {
 class BeatGrid final : public Scene {
 public:
     bool Load() override { return true; }
-    bool SamplesDesktop() const override { return true; }
 
     void SetPlaying(bool playing) override { audio_.SetListening(playing); }
 

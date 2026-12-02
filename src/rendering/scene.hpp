@@ -7,6 +7,9 @@
 
 namespace dockadia {
 
+// Earliest desktop capture after a tray menu closes. Used only on the UI thread.
+inline std::uint64_t desktopSampleAfterMs{};
+
 struct TaskbarControlLayout {
     float leadingEnd{}, trayStart{}, entranceStart{};
     bool operator==(const TaskbarControlLayout&) const = default;
@@ -51,7 +54,6 @@ public:
     virtual bool PaintMotionBase(std::span<std::uint32_t>, const SceneLayout&) const { return false; }
     virtual std::span<const SceneAsset> Assets() const { return {}; }
     virtual bool TracksTaskbarControls() const { return false; }
-    virtual bool SamplesDesktop() const { return false; }
     virtual bool RestoreStaticOnPause() const { return false; }
     virtual void SetPlaying(bool) {}
     virtual void SetLayout(const SceneLayout&) {}

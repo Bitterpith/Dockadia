@@ -295,7 +295,7 @@ std::optional<PageColors> PagePaletteSampler::Update(const SceneLayout& layout) 
         // Let the foreground animation settle without bringing a scheduled capture forward.
         nextSample_ = std::max(nextSample_, now + 300);
     }
-    if (now < nextSample_ || now < holdUntil_) return std::nullopt;
+    if (now < nextSample_ || now < holdUntil_ || now < desktopSampleAfterMs) return std::nullopt;
     nextSample_ = now + 550;
     const auto taskbar = reinterpret_cast<HWND>(layout.taskbarWindow);
     if (ShellPopupUnderPointer(layout, foreground, taskbar)) {

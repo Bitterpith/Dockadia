@@ -234,13 +234,12 @@ public:
     }
 
     void Refresh(bool verify = false) {
-        if (menuOpen_ || !selected_) return;
+        if (!selected_) return;
         SyncTargets();
         const bool light = UsesLightTaskbar();
         const bool leftAligned = TaskbarIsLeftAligned();
         const auto now = GetTickCount64();
         const auto frameNow = FrameClock::now();
-        const bool fading = now < sampleAfterMenu_;
         const bool glass = dockadia::SceneCatalog()[selectedScene_].glass;
         const auto foreground = GetForegroundWindow();
         const auto changedMonitor = foreground != foreground_
@@ -255,10 +254,9 @@ public:
             const dockadia::SceneLayout layout{bounds.right - bounds.left, bounds.bottom - bounds.top,
                 light, leftAligned, {}, bounds.left, bounds.top, screen.top,
                 reinterpret_cast<std::uintptr_t>(target.window), target.secondary, GetDpiForWindow(target.window)};
-            const bool playing = exposed && !(fading && target.scene.SamplesDesktop());
             const bool running = target.scene.Refresh(target.background, window_, target.window, layout,
-                                                       visible, playing, verify);
-            if (!playing || target.scene.IsApplied(target.background)) target.unavailableSince = 0;
+                                                       visible, exposed, verify);
+            if (!exposed || target.scene.IsApplied(target.background)) target.unavailableSince = 0;
             else if (!target.unavailableSince) target.unavailableSince = now;
             if (!running) target.nextFrame = {};
             else if (glass && changedMonitor && target.monitor == changedMonitor) target.nextFrame = frameNow;
@@ -266,8 +264,7 @@ public:
                 target.nextFrame = frameNow + std::chrono::milliseconds(target.scene.FrameIntervalMs());
         }
         ScheduleFrames();
-        const auto refreshInterval = anyVisible ? SceneGeometryIntervalMs : IdleIntervalMs;
-        SetInterval(fading ? std::min(refreshInterval, static_cast<UINT>(sampleAfterMenu_ - now)) : refreshInterval);
+        SetInterval(anyVisible ? SceneGeometryIntervalMs : IdleIntervalMs);
     }
 
     void SurfaceLost(std::uint64_t id) {
@@ -351,7 +348,7 @@ public:
 
     void AdvanceScene() {
         const auto now = FrameClock::now();
-        if (menuOpen_ || frameDeadline_ == FrameDeadline{}) return;
+        if (frameDeadline_ == FrameDeadline{}) return;
         CancelFrameTimer();
         for (auto& target : targets_) {
             if (target.nextFrame == FrameDeadline{} || target.nextFrame > now) continue;
@@ -415,7 +412,11 @@ public:
         POINT cursor{};
         GetCursorPos(&cursor);
         menuOpen_ = true;
-        CancelFrameTimer();
+        // The native menu pumps window messages but does not wait on our frame handle.
+        if (preciseTimerRunning_) {
+            CancelFrameTimer();
+            ScheduleFrames();
+        }
         ShowWindow(tray_, SW_SHOWNOACTIVATE);
         SetForegroundWindow(tray_);
         const auto command = TrackPopupMenu(menu, TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
@@ -426,8 +427,7 @@ public:
         DestroyMenu(menu);
         if (!selected_) return;
         // Menu dismissal can leave a fading popup in the glass sampling strip.
-        sampleAfterMenu_ = GetTickCount64() + MenuSampleDelayMs;
-        for (auto& target : targets_) target.scene.ResetFrameClock();
+        dockadia::desktopSampleAfterMs = GetTickCount64() + MenuSampleDelayMs;
         PostMessageW(window_, RefreshMessage, 0, 0);
         if (command >= SceneCommand && command - SceneCommand < scenes.size()) {
             const auto index = command - SceneCommand;
@@ -534,7 +534,7 @@ private:
         const auto delay = static_cast<UINT>(std::max<std::int64_t>(1, remaining));
 
         // WM_TIMER often rounds the short interval up by a full system tick.
-        if (delay <= 16) {
+        if (!menuOpen_ && delay <= 16) {
             if (!preciseTimer_) {
                 preciseTimer_ = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
                                                       TIMER_MODIFY_STATE | SYNCHRONIZE);
@@ -551,7 +551,6 @@ private:
     HWND foreground_{};
     UINT taskbarCreated_{};
     UINT interval_{};
-    ULONGLONG sampleAfterMenu_{};
     bool menuOpen_{}, selected_{};
     std::list<TaskbarTarget> targets_;
     std::size_t selectedScene_{}, lastGlass_{};

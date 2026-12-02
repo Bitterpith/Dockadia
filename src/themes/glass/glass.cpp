@@ -13,7 +13,6 @@ public:
     explicit GlassScene(GlassStyle style) : style_(style) {}
 
     bool Load() override { return true; }
-    bool SamplesDesktop() const override { return true; }
     void SetLayout(const SceneLayout& layout) override { layout_ = layout; }
 
     void Paint(std::span<std::uint32_t> pixels, const SceneLayout& layout) const override {
@@ -25,6 +24,7 @@ public:
     }
 
     bool Advance(float, SceneFrame&) override {
+        if (GetTickCount64() < desktopSampleAfterMs) return false;
         sampleAttempted_ = true;
         const int width = layout_.pixelWidth;
         const int height = layout_.pixelHeight;
