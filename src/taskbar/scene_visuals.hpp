@@ -92,7 +92,7 @@ public:
         return true;
     }
 
-    BackgroundReply Present(const SceneFrame& frame) {
+    BackgroundReply Present(const SceneFrame& frame, TaskbarEdge edge) {
         using namespace winrt::Windows::UI::Composition;
         using winrt::Windows::UI::Xaml::Hosting::ElementCompositionPreview;
         if (!root_ || ElementCompositionPreview::GetElementChildVisual(host_) != root_) {
@@ -106,10 +106,26 @@ public:
         const float actualWidth = static_cast<float>(host_.ActualWidth());
         const float actualHeight = static_cast<float>(host_.ActualHeight());
         if (actualWidth <= 0 || actualHeight <= 0) return BackgroundReply::Skipped;
-        const bool geometryChanged = frame.width != width_ || actualWidth != actualWidth_ || actualHeight != actualHeight_;
+        const bool geometryChanged = frame.width != width_ || actualWidth != actualWidth_ || actualHeight != actualHeight_ || edge != edge_;
         if (geometryChanged) {
             root_.Size({frame.width, SceneHeight});
-            root_.Scale({actualWidth / frame.width, actualHeight / SceneHeight, 1.f});
+            const float along = (Vertical(edge) ? actualHeight : actualWidth) / frame.width;
+            const float across = (Vertical(edge) ? actualWidth : actualHeight) / SceneHeight;
+            using winrt::Windows::Foundation::Numerics::float4x4;
+            auto matrix = float4x4::identity();
+            matrix.m11 = along;
+            matrix.m22 = across;
+            if (Vertical(edge)) {
+                matrix.m11 = matrix.m22 = 0.f;
+                matrix.m12 = along;
+                matrix.m21 = edge == TaskbarEdge::Left ? -across : across;
+                if (edge == TaskbarEdge::Left) matrix.m41 = actualWidth;
+            } else if (edge == TaskbarEdge::Top) {
+                matrix.m22 = -across;
+                matrix.m42 = actualHeight;
+            }
+            root_.TransformMatrix(matrix);
+            edge_ = edge;
             width_ = frame.width;
             actualWidth_ = actualWidth;
             actualHeight_ = actualHeight;
@@ -128,7 +144,7 @@ public:
                 const auto origin = host_.TransformToVisual(foregroundHost_).TransformPoint({0.f, 0.f});
                 foreground_.Offset({origin.X, origin.Y, 0.f});
                 foreground_.Size(root_.Size());
-                foreground_.Scale(root_.Scale());
+                foreground_.TransformMatrix(root_.TransformMatrix());
             } catch (...) {
                 ClearForeground();
             }
@@ -158,10 +174,21 @@ public:
             root.Children().InsertAtTop(icon_);
             iconRoot_ = root;
         }
-        icon_.Size({width, height});
-        icon_.CenterPoint({width * .5f, height * .5f, 0.f});
-        icon_.Offset({x - width * .5f, y - height * .5f, 0.f});
-        icon_.RotationAngle(angle);
+        const float w = Vertical(edge_) ? height : width;
+        const float h = Vertical(edge_) ? width : height;
+        icon_.Size({w,h});
+        using namespace winrt::Windows::Foundation::Numerics;
+        // The snapshot already faces the screen. Undo the scene orientation before its flight spin.
+        auto basis = float4x4::identity();
+        if (Vertical(edge_)) {
+            basis.m11 = basis.m22 = 0.f;
+            basis.m12 = edge_ == TaskbarEdge::Left ? -1.f : 1.f;
+            basis.m21 = 1.f;
+        } else if (edge_ == TaskbarEdge::Top) {
+            basis.m22 = -1.f;
+        }
+        icon_.TransformMatrix(make_float4x4_translation(-w*.5f,-h*.5f,0.f) * basis *
+                              make_float4x4_rotation_z(angle) * make_float4x4_translation(x,y,0.f));
         icon_.Opacity(opacity);
         icon_.IsVisible(true);
     }
@@ -301,6 +328,7 @@ private:
     std::array<std::shared_ptr<const Texture>, MaxSceneTextures> textures_{};
     SpritePool sprites_{}, foregroundSprites_{};
     ULONGLONG nextForegroundProbe_{};
+    TaskbarEdge edge_{};
     float width_{}, actualWidth_{}, actualHeight_{};
 };
 

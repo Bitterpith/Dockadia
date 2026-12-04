@@ -2,7 +2,7 @@
 #define NOMINMAX
 #include "glass.hpp"
 
-#include "rendering/bitmap.hpp"
+#include "rendering/page_strip.hpp"
 #include "rendering/materials/frost.hpp"
 
 namespace dockadia {
@@ -39,11 +39,13 @@ public:
         const auto screen = GetDC(nullptr);
         if (!screen) return false;
         bool changed = false;
-        if (sample_.Resize(screen, sampleWidth, sampleHeight)) {
+        RECT area{layout_.screenX,top,layout_.screenX+width,bottom};
+        const auto source = strip_.Prepare(screen,area,layout_.edge);
+        if (source && sample_.Resize(screen, sampleWidth, sampleHeight)) {
             SetStretchBltMode(sample_.Dc(), HALFTONE);
             SetBrushOrgEx(sample_.Dc(), 0, 0, nullptr);
-            if (StretchBlt(sample_.Dc(), 0, 0, sampleWidth, sampleHeight, screen,
-                           layout_.screenX, top, width, bottom - top, SRCCOPY)) {
+            if (StretchBlt(sample_.Dc(), 0, 0, sampleWidth, sampleHeight, source,
+                           area.left, area.top, width, bottom - top, SRCCOPY)) {
                 GdiFlush();
                 changed = material_.Update(sample_.Pixels(), sampleWidth, sampleHeight, layout_.light, style_);
                 sampled_ = true;
@@ -67,6 +69,7 @@ private:
     GlassStyle style_;
     SceneLayout layout_{};
     Bitmap sample_;
+    PageStrip strip_;
     mutable GlassMaterial material_;
     ULONGLONG lastChange_{};
     bool sampled_{}, sampleAttempted_{};

@@ -53,10 +53,10 @@ struct VisualElementStrings {
 struct BackgroundShape {
     void Hide() {
         RestoreImage();
-        if (!rectangle || hidden) {
+        if (!element) {
             return;
         }
-        auto visual = xaml::Hosting::ElementCompositionPreview::GetElementVisual(rectangle);
+        auto visual = hidden ? hidden : xaml::Hosting::ElementCompositionPreview::GetElementVisual(element);
         if (visual.IsVisible()) {
             // Hide the decorative visual without touching XAML layout or its theme bindings.
             visual.IsVisible(false);
@@ -66,6 +66,7 @@ struct BackgroundShape {
 
     void SetImage(const ImageBrush& brush) {
         Show();
+        const auto rectangle = element.as<Rectangle>();
         const auto current = rectangle.Fill();
         if (current != brush) {
             if (!image || current != image) {
@@ -83,6 +84,7 @@ struct BackgroundShape {
 
     void RestoreImage() {
         if (image) {
+            const auto rectangle = element.as<Rectangle>();
             if (rectangle.Fill() == image) {
                 rectangle.Fill(originalFill);
             }
@@ -100,7 +102,7 @@ struct BackgroundShape {
     }
 
     InstanceHandle handle{};
-    Rectangle rectangle{nullptr};
+    xaml::FrameworkElement element{nullptr};
     winrt::Windows::UI::Composition::Visual hidden{nullptr};
     ImageBrush image{nullptr};
     Brush originalFill{nullptr};
@@ -130,7 +132,7 @@ public:
 
     HWND Control() const { return control_; }
 
-    void SetShape(InstanceHandle source, unsigned index, InstanceHandle handle, const Rectangle& rectangle) {
+    void SetShape(InstanceHandle source, unsigned index, InstanceHandle handle, const xaml::FrameworkElement& element) {
         if (sourceHandle_ != source) {
             SurfaceLost();
             RestoreBackground();
@@ -141,7 +143,7 @@ public:
         if (shape.handle == handle) return;
         if (!index) SurfaceLost();
         shape.Restore();
-        shape = {handle, rectangle};
+        shape = {handle, element};
         nextMetrics_ = 0;
         if (!activeImage_) return;
         if (!index) shape.SetImage(activeImage_);
@@ -188,10 +190,11 @@ private:
         return false;
     }
 
-    const dockadia::TaskbarMetrics& Metrics() {
+    const dockadia::TaskbarMetrics& Metrics(dockadia::TaskbarEdge edge) {
         const auto now = GetTickCount64();
-        if (now >= nextMetrics_) {
-            metrics_ = dockadia::ReadTaskbarMetrics(shapes_[0].rectangle);
+        if (now >= nextMetrics_ || edge != metricsEdge_) {
+            metricsEdge_ = edge;
+            metrics_ = dockadia::ReadTaskbarMetrics(shapes_[0].element,edge);
             nextMetrics_ = now + 780;
         }
         return metrics_;
@@ -237,7 +240,7 @@ private:
     }
 
     bool MountSurface(HWND owner, const COPYDATASTRUCT& packet) {
-        if (!shapes_[0].rectangle || packet.cbData != sizeof(dockadia::SceneSurfaceInfo)) return false;
+        if (!shapes_[0].element || packet.cbData != sizeof(dockadia::SceneSurfaceInfo)) return false;
         dockadia::SceneSurfaceInfo info{};
         std::memcpy(&info, packet.lpData, sizeof(info));
         if (owner == owner_ && surface_ && info.id <= surface_.Info().id) return info.id == surface_.Info().id;
@@ -265,8 +268,12 @@ private:
         activeBitmap_ = std::move(bitmap);
         activePixels_ = pixels;
         activeImage_ = std::move(brush);
-        shapes_[1].Hide();
+        HideBorders();
         return true;
+    }
+
+    void HideBorders() {
+        for (std::size_t slot = 1; slot < shapes_.size(); ++slot) shapes_[slot].Hide();
     }
 
     void SurfaceLost() {
@@ -282,7 +289,7 @@ private:
         const auto dirty = surface_.Read(activePixels_, frame);
         if (dirty & dockadia::SurfacePixels) activeBitmap_.Invalidate();
         if (dirty & dockadia::SurfaceSprites) {
-            const auto result = scene_.Present(frame);
+            const auto result = scene_.Present(frame, surface_.Info().edge);
             if (result == dockadia::BackgroundReply::Applied) DrawIcon(frame.icon);
             if (result == dockadia::BackgroundReply::Detached) SurfaceLost();
         }
@@ -302,11 +309,11 @@ private:
     }
 
     bool PrepareIcon(LPARAM directionAndMouth) {
-        if (icon_.image || !shapes_[0].rectangle || !directionAndMouth ||
+        if (icon_.image || !shapes_[0].element || !directionAndMouth ||
             directionAndMouth < -16384 || directionAndMouth > 16384) return false;
-        icon_ = dockadia::FindTaskbarIcon(shapes_[0].rectangle,
+        icon_ = dockadia::FindTaskbarIcon(shapes_[0].element,
             std::abs(static_cast<float>(directionAndMouth)), directionAndMouth < 0 ? -1 : 1,
-            lastIcon_.get());
+            lastIcon_.get(), surface_.Info().edge);
         if (!icon_.image) return false;
         iconDeadline_ = GetTickCount64() + 6500;
         if (!SetTimer(control_, IconWatchdog, 200, nullptr)) {
@@ -326,7 +333,7 @@ private:
             const auto width = bitmap.PixelWidth(), height = bitmap.PixelHeight();
             if (serial != iconSerial_) co_return;
             if (width <= 0 || height <= 0 || pixels.Length() != static_cast<unsigned>(width * height * 4) ||
-                !dockadia::StillTaskbarIcon(icon_, shapes_[0].rectangle)) {
+                !dockadia::StillTaskbarIcon(icon_, shapes_[0].element, surface_.Info().edge)) {
                 ReleaseIcon();
                 co_return;
             }
@@ -359,7 +366,7 @@ private:
 
     dockadia::TaskbarIconState IconStatus() {
         if (icon_.image && (GetTickCount64() >= iconDeadline_ ||
-            !dockadia::StillTaskbarIcon(icon_, shapes_[0].rectangle))) ReleaseIcon();
+            !dockadia::StillTaskbarIcon(icon_, shapes_[0].element, surface_.Info().edge))) ReleaseIcon();
         if (!icon_.image) return dockadia::TaskbarIconState::Unavailable;
         return iconReady_ ? dockadia::TaskbarIconState::Ready : dockadia::TaskbarIconState::Pending;
     }
@@ -444,7 +451,7 @@ private:
                     packet->cbData <= sizeof(dockadia::SceneTextureHeader) + dockadia::MaxTextureBytes) {
                     dockadia::SceneTextureHeader header{};
                     std::memcpy(&header, packet->lpData, sizeof(header));
-                    return self->scene_.SetTexture(self->shapes_[0].rectangle, owner, header,
+                    return self->scene_.SetTexture(self->shapes_[0].element, owner, header,
                         static_cast<const BYTE*>(packet->lpData) + sizeof(header),
                         packet->cbData - static_cast<UINT>(sizeof(header)));
                 }
@@ -461,7 +468,7 @@ private:
             }
             if (owner == self->owner_ && self->activeImage_) {
                 if (message == dockadia::BackgroundAppRange) {
-                    const auto range = self->Metrics().apps;
+                    const auto range = self->Metrics(self->surface_.Info().edge).apps;
                     return MAKELRESULT(std::lround(range.left), std::lround(range.right));
                 }
                 if (message == dockadia::BackgroundPrepareIcon) return self->PrepareIcon(lparam);
@@ -470,7 +477,8 @@ private:
             }
             if (message == dockadia::BackgroundControlLayout && IsWindow(owner) &&
                 (!self->owner_ || self->owner_ == owner)) {
-                const auto& metrics = self->Metrics();
+                if (lparam < 0 || lparam > static_cast<LPARAM>(dockadia::TaskbarEdge::Right)) return 0;
+                const auto& metrics = self->Metrics(static_cast<dockadia::TaskbarEdge>(lparam));
                 if (!metrics.ready) return 0;
                 const auto& controls = metrics.controls;
                 const auto word = [](float value) {
@@ -481,8 +489,9 @@ private:
             }
             if (message == dockadia::BackgroundHasImage) {
                 const auto& fill = self->shapes_[0];
-                const bool attached = self->owner_ == owner && self->activeImage_ && fill.rectangle &&
-                                      fill.rectangle.Fill() == self->activeImage_;
+                const bool attached = self->owner_ == owner && self->activeImage_ && fill.element &&
+                                      fill.element.as<Rectangle>().Fill() == self->activeImage_;
+                if (attached) self->HideBorders();
                 return static_cast<LRESULT>(attached ? dockadia::BackgroundReply::Applied
                                                      : dockadia::BackgroundReply::Detached);
             }
@@ -510,9 +519,10 @@ private:
         return 0;
     }
 
-    std::array<BackgroundShape, 2> shapes_;
+    std::array<BackgroundShape, 3> shapes_; // fill, page-side stroke, screen-side stroke
     dockadia::TaskbarMetrics metrics_;
     ULONGLONG nextMetrics_{};
+    dockadia::TaskbarEdge metricsEdge_{};
     dockadia::SceneVisuals scene_;
     dockadia::TaskbarIcon icon_;
     winrt::weak_ref<xaml::FrameworkElement> lastIcon_;
@@ -556,8 +566,9 @@ struct BackgroundSite : winrt::implements<BackgroundSite, IObjectWithSite, IVisu
         diagnostics_ = object.as<IXamlDiagnostics>();
         AddRef();
         if (!TrySubmitThreadpoolCallback(Subscribe, this, nullptr)) {
+            const auto error = GetLastError();
             Release();
-            return HRESULT_FROM_WIN32(GetLastError());
+            return HRESULT_FROM_WIN32(error);
         }
         return S_OK;
     } catch (...) {
@@ -583,11 +594,13 @@ struct BackgroundSite : winrt::implements<BackgroundSite, IObjectWithSite, IVisu
             return S_OK;
         }
         const std::wstring_view name{element.Name, SysStringLen(element.Name)};
-        if (type != L"Windows.UI.Xaml.Shapes.Rectangle" ||
-            (name != L"BackgroundFill" && name != L"BackgroundStroke")) return S_OK;
-        const auto rectangle = Inspect(element.Handle).try_as<Rectangle>();
-        if (!rectangle || !IsTaskbarBackground(rectangle)) return S_OK;
-        RegisterShape(rectangle, name == L"BackgroundFill" ? 0u : 1u, element.Handle);
+        const bool screenEdge = name == L"ScreenEdgeStroke";
+        if (!screenEdge && (type != L"Windows.UI.Xaml.Shapes.Rectangle" ||
+            (name != L"BackgroundFill" && name != L"BackgroundStroke"))) return S_OK;
+        const auto shape = Inspect(element.Handle).try_as<xaml::FrameworkElement>();
+        if (!shape || !HasAncestor(shape, screenEdge ? L"Taskbar.TaskbarFrame" : L"Taskbar.TaskbarBackground"))
+            return S_OK;
+        RegisterShape(shape, screenEdge ? 2u : (name == L"BackgroundFill" ? 0u : 1u), element.Handle);
         return S_OK;
     } catch (...) {
         return winrt::to_hresult();
@@ -602,7 +615,7 @@ private:
         InstanceHandle source{};
         DWORD thread{};
         HWND control{};
-        std::array<InstanceHandle, 2> shapes{};
+        std::array<InstanceHandle, 3> shapes{};
     };
 
     static void CALLBACK Subscribe(PTP_CALLBACK_INSTANCE, void* context) noexcept {
@@ -621,16 +634,16 @@ private:
         return object.as<IInspectable>();
     }
 
-    static bool IsTaskbarBackground(const Rectangle& rectangle) {
-        for (auto parent = xaml::Media::VisualTreeHelper::GetParent(rectangle); parent;
+    static bool HasAncestor(const xaml::FrameworkElement& element, std::wstring_view type) {
+        for (auto parent = xaml::Media::VisualTreeHelper::GetParent(element); parent;
              parent = xaml::Media::VisualTreeHelper::GetParent(parent)) {
-            if (winrt::get_class_name(parent) == L"Taskbar.TaskbarBackground") return true;
+            if (std::wstring_view(winrt::get_class_name(parent)) == type) return true;
         }
         return false;
     }
 
-    void RegisterShape(const Rectangle& rectangle, unsigned slot, InstanceHandle handle) {
-        const auto xamlRoot = rectangle.XamlRoot();
+    void RegisterShape(const xaml::FrameworkElement& element, unsigned slot, InstanceHandle handle) {
+        const auto xamlRoot = element.XamlRoot();
         if (!xamlRoot) return;
         const DWORD thread = GetCurrentThreadId();
         std::vector<InstanceHandle> candidates;
@@ -668,7 +681,7 @@ private:
                     return;
                 }
             }
-            target->SetShape(source, slot, handle, rectangle);
+            target->SetShape(source, slot, handle, element);
             return;
         }
     }
@@ -679,7 +692,7 @@ private:
             std::lock_guard guard(lock_);
             const auto root = std::ranges::find_if(roots_, [&](const Root& item) {
                 return item.source == handle || (item.control &&
-                    (item.shapes[0] == handle || item.shapes[1] == handle));
+                    std::ranges::find(item.shapes,handle) != item.shapes.end());
             });
             if (root == roots_.end()) return;
             removed = *root;

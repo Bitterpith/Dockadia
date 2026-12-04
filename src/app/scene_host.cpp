@@ -47,10 +47,17 @@ void SceneHost::Pause(TaskbarBackground& background) {
 std::span<const std::uint32_t> SceneHost::PaintPixels(bool required, bool motionBase) {
     if (!required && !motionBase) return {};
     pixels_.resize(static_cast<std::size_t>(layout_.pixelWidth) * layout_.pixelHeight);
-    if (motionBase && scene_->PaintMotionBase(pixels_, layout_)) return pixels_;
-    if (!required) return {};
-    scene_->Paint(pixels_, layout_);
-    return pixels_;
+    if (!(motionBase && scene_->PaintMotionBase(pixels_, layout_))) {
+        if (!required) return {};
+        scene_->Paint(pixels_, layout_);
+    }
+    if (layout_.edge == TaskbarEdge::Bottom) return pixels_;
+    const int length = layout_.pixelWidth, thickness = layout_.pixelHeight;
+    screenPixels_.resize(pixels_.size());
+    for (int v=0; v<thickness; ++v)
+        for (int u=0; u<length; ++u)
+            screenPixels_[ScreenIndex(u,v,length,thickness,layout_.edge)] = pixels_[v*length+u];
+    return screenPixels_;
 }
 
 bool SceneHost::LoadTextures(TaskbarBackground& background, HWND owner) {
@@ -68,7 +75,7 @@ bool SceneHost::LoadTextures(TaskbarBackground& background, HWND owner) {
 
 bool SceneHost::Refresh(TaskbarBackground& background, HWND owner, HWND taskbar, const SceneLayout& requested,
                         bool visible, bool playing, bool verify) {
-    if (!scene_ || !visible || !background.Connect(taskbar, owner)) {
+    if (!scene_ || !visible || !background.Connect(taskbar, owner, requested.edge)) {
         Pause(background);
         return false;
     }
@@ -88,7 +95,7 @@ bool SceneHost::Refresh(TaskbarBackground& background, HWND owner, HWND taskbar,
     auto layout = requested;
     if (scene_->TracksTaskbarControls()) {
         const bool sameGeometry = layout.pixelWidth == layout_.pixelWidth && layout.pixelHeight == layout_.pixelHeight &&
-            layout.leftAligned == layout_.leftAligned;
+            layout.leftAligned == layout_.leftAligned && layout.edge == layout_.edge;
         if (sameGeometry) layout.controls = layout_.controls;
         if (!sameGeometry || !mounted || (playing && now >= nextControls_)) {
             if (const auto controls = background.ControlLayout(owner, layout)) layout.controls = *controls;
@@ -104,13 +111,16 @@ bool SceneHost::Refresh(TaskbarBackground& background, HWND owner, HWND taskbar,
         pixelsDirty_ = true;
     }
 
-    if (!mounted || !background.HasSize(layout_.pixelWidth, layout_.pixelHeight)) {
+    const int width = Vertical(layout_.edge) ? layout_.pixelHeight : layout_.pixelWidth;
+    const int height = Vertical(layout_.edge) ? layout_.pixelWidth : layout_.pixelHeight;
+    if (!mounted || !background.HasSize(width, height, layout_.edge)) {
         const auto pixels = PaintPixels(true, sentFrame_ && !scene_->Assets().empty());
-        if (!background.Mount(owner, generation_, layout_.pixelWidth, layout_.pixelHeight, pixels)) {
+        if (!background.Mount(owner, generation_, width, height, layout_.edge, pixels)) {
             Pause(background);
             return false;
         }
         pixelsDirty_ = false;
+        sentFrame_ = false;
     }
 
     if (!playing) {

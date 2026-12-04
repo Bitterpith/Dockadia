@@ -134,12 +134,17 @@ bool TaskbarIsLeftAligned() {
     return alignment == 0;
 }
 
-bool ScreenIsCovered(const RECT& screen, HWND taskbar, const RECT& bar) {
+bool ScreenIsCovered(const RECT& screen, HWND taskbar, const RECT& physicalBar, dockadia::TaskbarEdge edge) {
+    const auto bar = dockadia::ToSceneRect(physicalBar, edge);
     const LONG y = (bar.top + bar.bottom) / 2;
     const LONG inset = std::min(45L, (bar.right - bar.left) / 4);
-    const auto cover = GetAncestor(WindowFromPoint({bar.left + inset, y}), GA_ROOT);
+    const auto coverAt = [&](LONG x) {
+        const auto pixel = dockadia::ToScreenRect(RECT{x, y, x + 1, y + 1}, edge);
+        return GetAncestor(WindowFromPoint({pixel.left, pixel.top}), GA_ROOT);
+    };
+    const auto cover = coverAt(bar.left + inset);
     if (!cover || cover == taskbar || cover == GetShellWindow() || cover == GetDesktopWindow() ||
-        GetAncestor(WindowFromPoint({bar.right - inset - 1, y}), GA_ROOT) != cover) return false;
+        coverAt(bar.right - inset - 1) != cover) return false;
     wchar_t name[32]{};
     GetClassNameW(cover, name, ARRAYSIZE(name));
     if (std::wstring_view(name) == L"WorkerW" || std::wstring_view(name) == L"Progman") return false;
@@ -150,7 +155,7 @@ bool ScreenIsCovered(const RECT& screen, HWND taskbar, const RECT& bar) {
            bounds.top <= screen.top + 2 && bounds.right >= screen.right - 2 && bounds.bottom >= screen.bottom - 2;
 }
 
-bool ReadTaskbarBounds(HWND taskbar, HMONITOR& monitor, RECT& bounds, RECT& screen) {
+bool ReadTaskbarBounds(HWND taskbar, HMONITOR& monitor, RECT& bounds, RECT& screen, dockadia::TaskbarEdge& edge) {
     RECT window{};
     monitor = MonitorFromWindow(taskbar, MONITOR_DEFAULTTONEAREST);
     if (!IsWindowVisible(taskbar) || !GetWindowRect(taskbar, &window)) {
@@ -162,10 +167,20 @@ bool ReadTaskbarBounds(HWND taskbar, HMONITOR& monitor, RECT& bounds, RECT& scre
         return false;
     }
     screen = info.rcMonitor;
-    const int height = bounds.bottom - bounds.top;
-    return std::abs(bounds.bottom - screen.bottom) <= 2 && std::abs(bounds.left - screen.left) <= 2 &&
-           std::abs(bounds.right - screen.right) <= 2 && height >= 16 &&
-           height >= window.bottom - window.top - 2 && bounds.top > screen.top;
+    using dockadia::TaskbarEdge;
+    for (const auto candidate : {TaskbarEdge::Bottom, TaskbarEdge::Top, TaskbarEdge::Left, TaskbarEdge::Right}) {
+        const auto b = dockadia::ToSceneRect(bounds, candidate);
+        const auto m = dockadia::ToSceneRect(screen, candidate);
+        const auto whole = dockadia::ToSceneRect(window, candidate);
+        const auto thickness = b.bottom - b.top;
+        if (std::abs(b.bottom-m.bottom) <= 2 && std::abs(b.left-m.left) <= 2 &&
+            std::abs(b.right-m.right) <= 2 && b.top > m.top && thickness >= 16 &&
+            thickness >= whole.bottom-whole.top-2) {
+            edge = candidate;
+            return true;
+        }
+    }
+    return false;
 }
 
 struct TaskbarTarget {
@@ -249,12 +264,15 @@ public:
         bool anyVisible = false;
         for (auto& target : targets_) {
             RECT bounds{}, screen{};
-            const bool visible = ReadTaskbarBounds(target.window, target.monitor, bounds, screen);
-            const bool exposed = visible && !ScreenIsCovered(screen, target.window, bounds);
+            dockadia::TaskbarEdge edge{};
+            const bool visible = ReadTaskbarBounds(target.window, target.monitor, bounds, screen, edge);
+            const bool exposed = visible && !ScreenIsCovered(screen, target.window, bounds, edge);
+            bounds = dockadia::ToSceneRect(bounds, edge);
+            screen = dockadia::ToSceneRect(screen, edge);
             anyVisible |= exposed;
             const dockadia::SceneLayout layout{bounds.right - bounds.left, bounds.bottom - bounds.top,
                 light, leftAligned, {}, bounds.left, bounds.top, screen.top,
-                reinterpret_cast<std::uintptr_t>(target.window), target.secondary, GetDpiForWindow(target.window)};
+                reinterpret_cast<std::uintptr_t>(target.window), target.secondary, GetDpiForWindow(target.window), edge};
             const bool running = target.scene.Refresh(target.background, window_, target.window, layout,
                                                        visible, exposed, verify);
             if (!exposed || target.scene.IsApplied(target.background)) target.unavailableSince = 0;
@@ -420,7 +438,18 @@ public:
         }
         ShowWindow(tray_, SW_SHOWNOACTIVATE);
         SetForegroundWindow(tray_);
-        const auto command = TrackPopupMenu(menu, TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
+        UINT anchor = TPM_BOTTOMALIGN;
+        for (const auto& target : targets_) {
+            RECT bounds{}, screen{};
+            HMONITOR monitor{};
+            dockadia::TaskbarEdge edge{};
+            if (!ReadTaskbarBounds(target.window, monitor, bounds, screen, edge) || !PtInRect(&screen, cursor)) continue;
+            if (edge == dockadia::TaskbarEdge::Top) anchor = TPM_TOPALIGN;
+            if (dockadia::Vertical(edge))
+                anchor = TPM_VCENTERALIGN | (edge == dockadia::TaskbarEdge::Right ? TPM_RIGHTALIGN : TPM_LEFTALIGN);
+            break;
+        }
+        const auto command = TrackPopupMenu(menu, anchor | TPM_RETURNCMD | TPM_NONOTIFY,
                                              cursor.x, cursor.y, 0, tray_, nullptr);
         ShowWindow(tray_, SW_HIDE);
         PostMessageW(tray_, WM_NULL, 0, 0);

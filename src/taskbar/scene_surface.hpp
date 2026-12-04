@@ -32,8 +32,8 @@ public:
     ~SceneSurface() { Reset(); }
 
     static bool ValidSize(int width, int height) {
-        return width > 0 && height > 0 && static_cast<unsigned>(width) <= BackgroundMaxWidth &&
-            static_cast<unsigned>(height) <= BackgroundMaxHeight;
+        return width > 0 && height > 0 && static_cast<unsigned>(std::max(width,height)) <= BackgroundMaxWidth &&
+            static_cast<unsigned>(std::min(width,height)) <= BackgroundMaxHeight;
     }
 
     bool Create(DWORD process, const SceneSurfaceInfo& info, bool legacy = false) {
@@ -123,8 +123,9 @@ private:
     static_assert(offsetof(SharedState, sprites) == 16 && sizeof(SharedState) == 2160);
 
     static bool Valid(const SceneSurfaceInfo& info) {
-        return info.id && info.scene && info.width && info.height && info.strokeVisible <= 1 &&
-            info.width <= BackgroundMaxWidth && info.height <= BackgroundMaxHeight;
+        return info.id && info.scene && info.width && info.height && info.edge <= TaskbarEdge::Right &&
+            (Vertical(info.edge) ? info.height : info.width) <= BackgroundMaxWidth &&
+            (Vertical(info.edge) ? info.width : info.height) <= BackgroundMaxHeight;
     }
 
     static std::size_t PixelBytes(const SceneSurfaceInfo& info) {

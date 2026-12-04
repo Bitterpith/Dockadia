@@ -34,7 +34,7 @@ private:
     std::uint32_t generation_{};
     ULONGLONG nextControls_{}, nextCheck_{};
     SceneLayout layout_{};
-    std::vector<std::uint32_t> pixels_;
+    std::vector<std::uint32_t> pixels_, screenPixels_;
     SceneFrame lastFrame_{};
     std::optional<std::chrono::steady_clock::time_point> lastTick_;
     bool pixelsDirty_{true}, texturesReady_{}, playing_{}, sentFrame_{};

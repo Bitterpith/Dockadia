@@ -2,13 +2,15 @@
 
 #include <cstdint>
 #include "../rendering/scene_frame.hpp"
+#include "../rendering/taskbar_edge.hpp"
 
 namespace dockadia {
 
-inline constexpr CLSID BackgroundSiteId{0x16badcda, 0x2e91, 0x4cee, {0x9a, 0xc0, 0xe3, 0x29, 0xa3, 0x49, 0xd7, 0x03}};
-inline constexpr auto BackgroundModule = L"DockadiaTaskbarScene16.dll";
-inline constexpr auto BackgroundWindow = L"Dockadia.TaskbarBackground.16";
-inline constexpr auto BackgroundEndpoint = L"Dockadia.BackgroundEndpoint.16";
+inline constexpr CLSID BackgroundSiteId{0x17badcda, 0x2e91, 0x4cee, {0x9a, 0xc0, 0xe3, 0x29, 0xa3, 0x49, 0xd7, 0x03}};
+inline constexpr auto BackgroundModule = L"DockadiaTaskbarScene17.dll";
+inline constexpr auto BackgroundWindow = L"Dockadia.TaskbarBackground.17";
+inline constexpr auto BackgroundEndpoint = L"Dockadia.BackgroundEndpoint.17";
+inline constexpr auto HorizontalBackgroundEndpoint = L"Dockadia.BackgroundEndpoint.16";
 inline constexpr auto PreviousBackgroundEndpoint = L"Dockadia.BackgroundEndpoint.15";
 inline constexpr auto PreviewWindow = L"DockadiaPreview";
 inline constexpr UINT BackgroundRestore = WM_APP + 1;
@@ -35,7 +37,7 @@ struct SceneSurfaceInfo {
     std::uint32_t width;
     std::uint32_t height;
     std::uint32_t scene;
-    std::uint32_t strokeVisible; // Keep the v15/v16 mount layout. Send zero to hide on older extensions.
+    TaskbarEdge edge; // Bottom encodes zero, the hidden-stroke setting on v15/v16.
 };
 
 struct SceneTextureHeader {

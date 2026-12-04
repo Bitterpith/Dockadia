@@ -112,7 +112,7 @@ bool AttachToExplorer(DWORD explorer) {
     if (path.empty() || GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
     const HMODULE xaml = LoadLibraryExW(L"Windows.UI.Xaml.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!xaml) return false;
-    bool attached = false;
+    bool initialized = false;
     {
         decltype(&InitializeXamlDiagnosticsEx) initialize{};
         const auto address = GetProcAddress(xaml, "InitializeXamlDiagnosticsEx");
@@ -133,32 +133,32 @@ bool AttachToExplorer(DWORD explorer) {
                 GetExitCodeThread(thread, &status);
                 CloseHandle(thread);
                 if (SUCCEEDED(static_cast<HRESULT>(status))) {
-                    attached = true;
+                    initialized = true;
                     break;
                 }
             }
         }
     }
     FreeLibrary(xaml);
-    return attached;
+    return initialized;
 }
 
-enum class AttachStatus { Pending, Attached, Failed };
+enum class AttachStatus { Initializing, WaitingForBridge, Failed };
 struct AttachAttempt {
     DWORD explorer{};
     ULONGLONG nextRetry{};
-    std::atomic<AttachStatus> status{AttachStatus::Pending};
+    std::atomic<AttachStatus> status{AttachStatus::Initializing};
 };
 
 void CALLBACK Attach(PTP_CALLBACK_INSTANCE, void* context) noexcept {
     const std::unique_ptr<std::shared_ptr<AttachAttempt>> work(static_cast<std::shared_ptr<AttachAttempt>*>(context));
-    bool attached = false;
+    bool initialized = false;
     try {
-        attached = AttachToExplorer((*work)->explorer);
+        initialized = AttachToExplorer((*work)->explorer);
     } catch (...) {
     }
-    if (!attached) OutputDebugStringW(L"Dockadia: could not connect to the taskbar XAML diagnostics endpoint\n");
-    (*work)->status.store(attached ? AttachStatus::Attached : AttachStatus::Failed);
+    if (!initialized) OutputDebugStringW(L"Dockadia: could not connect to the taskbar XAML diagnostics endpoint\n");
+    (*work)->status.store(initialized ? AttachStatus::WaitingForBridge : AttachStatus::Failed);
 }
 
 void EnsureAttached(DWORD explorer) {
@@ -174,7 +174,7 @@ void EnsureAttached(DWORD explorer) {
     for (HWND bridge{}; (bridge = FindWindowExW(HWND_MESSAGE, bridge, BackgroundWindow, nullptr));) {
         DWORD process{};
         if (GetWindowThreadProcessId(bridge, &process) && process == explorer) {
-            attempt->status = AttachStatus::Attached;
+            attempt->status = AttachStatus::WaitingForBridge;
             return;
         }
     }
@@ -195,12 +195,19 @@ bool TaskbarComponentMissing() {
     return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
 }
 
-bool TaskbarBackground::Connect(HWND taskbar, HWND owner) {
+bool TaskbarBackground::Connect(HWND taskbar, HWND owner, TaskbarEdge edge) {
     // Explorer keeps a diagnostics session alive after Dockadia exits. If it is
     // already serving the previous protocol, it can still present ordinary sprites.
     auto endpoint = static_cast<HWND>(GetPropW(taskbar, BackgroundEndpoint));
-    const bool legacy = !endpoint;
-    if (legacy) endpoint = static_cast<HWND>(GetPropW(taskbar, PreviousBackgroundEndpoint));
+    const bool needsCurrentComponent = !endpoint;
+    bool legacy = false;
+    if (!endpoint && edge == TaskbarEdge::Bottom) {
+        endpoint = static_cast<HWND>(GetPropW(taskbar, HorizontalBackgroundEndpoint));
+        if (!endpoint) {
+            endpoint = static_cast<HWND>(GetPropW(taskbar, PreviousBackgroundEndpoint));
+            legacy = endpoint != nullptr;
+        }
+    }
     if (taskbar_ != taskbar || endpoint != bridge_) {
         if (bridge_ && IsWindow(bridge_)) Restore(owner);
         else ForgetSurface();
@@ -216,15 +223,15 @@ bool TaskbarBackground::Connect(HWND taskbar, HWND owner) {
         ForgetSurface();
         bridge_ = nullptr;
     }
-    if (!bridge_) {
+    if (!bridge_ || needsCurrentComponent) {
         DWORD explorer{};
         if (GetWindowThreadProcessId(taskbar, &explorer)) EnsureAttached(explorer);
     }
     return bridge_ != nullptr;
 }
 
-bool TaskbarBackground::HasSize(int width, int height) const {
-    return surface_ && surface_.Info().width == static_cast<unsigned>(width) &&
+bool TaskbarBackground::HasSize(int width, int height, TaskbarEdge edge) const {
+    return surface_ && surface_.Info().edge == edge && surface_.Info().width == static_cast<unsigned>(width) &&
         surface_.Info().height == static_cast<unsigned>(height);
 }
 
@@ -233,14 +240,14 @@ BackgroundReply TaskbarBackground::ImageStatus(HWND owner) const {
     return RequestBackground(bridge_, BackgroundHasImage, owner, 0, 16);
 }
 
-bool TaskbarBackground::Mount(HWND owner, std::uint32_t scene, int width, int height,
+bool TaskbarBackground::Mount(HWND owner, std::uint32_t scene, int width, int height, TaskbarEdge edge,
                               std::span<const std::uint32_t> pixels) {
     if (!bridge_ || !SceneSurface::ValidSize(width, height) ||
         pixels.size() != static_cast<std::size_t>(width) * height) {
         return false;
     }
     SceneSurfaceInfo info{++nextSurfaceId, static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(height),
-                          scene, 0u};
+                          scene, edge};
     SceneSurface next;
     if (!next.Create(GetCurrentProcessId(), info, legacyBridge_) || !next.Write(pixels)) return false;
     COPYDATASTRUCT data{BackgroundSurfaceData, sizeof(info), &info};
@@ -302,7 +309,7 @@ TaskbarAppRange TaskbarBackground::AppRange() {
 std::optional<TaskbarControlLayout> TaskbarBackground::ControlLayout(HWND owner, const SceneLayout& layout) {
     DWORD_PTR reply{};
     TaskbarControlLayout controls{};
-    if (!bridge_ || !SendMessageTimeoutW(bridge_, BackgroundControlLayout, reinterpret_cast<WPARAM>(owner), 0,
+    if (!bridge_ || !SendMessageTimeoutW(bridge_, BackgroundControlLayout, reinterpret_cast<WPARAM>(owner), static_cast<LPARAM>(layout.edge),
                                         SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT, 20, &reply)) return std::nullopt;
     const auto packed = static_cast<std::uint64_t>(reply);
     if (!(packed & BackgroundControlsReady)) return std::nullopt;
@@ -311,8 +318,10 @@ std::optional<TaskbarControlLayout> TaskbarBackground::ControlLayout(HWND owner,
     if (!controls.trayStart) {
         const auto tray = FindWindowExW(taskbar_, nullptr, L"TrayNotifyWnd", nullptr);
         RECT taskbar{}, region{};
-        if (tray && IsWindowVisible(tray) && GetWindowRect(taskbar_, &taskbar) && GetWindowRect(tray, &region) &&
-            region.left > taskbar.left && region.left < taskbar.right && layout.pixelHeight > 0) {
+        if (tray && IsWindowVisible(tray) && GetWindowRect(taskbar_, &taskbar) && GetWindowRect(tray, &region) && layout.pixelHeight > 0) {
+            taskbar = ToSceneRect(taskbar,layout.edge);
+            region = ToSceneRect(region,layout.edge);
+            if (region.left <= taskbar.left || region.left >= taskbar.right) return controls;
             controls.trayStart = std::round(static_cast<float>(region.left - taskbar.left) * SceneHeight /
                                            layout.pixelHeight);
         }

@@ -9,17 +9,17 @@ call "%VS_INSTALL%\VC\Auxiliary\Build\vcvars64.bat" >nul
 if errorlevel 1 goto missing
 if not exist out\obj mkdir out\obj
 cl /nologo /std:c++20 /O2 /W4 /WX /utf-8 /EHsc /MT /DUNICODE /D_UNICODE /LD /DWINRT_NO_SOURCE_LOCATION ^
-    /Foout\obj\ /Feout\obj\DockadiaTaskbarScene16.dll src\taskbar\background_extension.cpp ^
+    /Foout\obj\ /Feout\obj\DockadiaTaskbarScene17.dll src\taskbar\background_extension.cpp ^
     /link /Brepro /EXPORT:DllGetClassObject,PRIVATE /EXPORT:DllCanUnloadNow,PRIVATE user32.lib ole32.lib oleaut32.lib windowsapp.lib shlwapi.lib shcore.lib comctl32.lib
 if errorlevel 1 goto failed
-fc /b out\obj\DockadiaTaskbarScene16.dll out\DockadiaTaskbarScene16.dll >nul 2>&1
+fc /b out\obj\DockadiaTaskbarScene17.dll out\DockadiaTaskbarScene17.dll >nul 2>&1
 if not errorlevel 1 goto build_app
-move /y out\obj\DockadiaTaskbarScene16.dll out\DockadiaTaskbarScene16.dll >nul 2>&1
+move /y out\obj\DockadiaTaskbarScene17.dll out\DockadiaTaskbarScene17.dll >nul 2>&1
 if not errorlevel 1 goto build_app
 rem Explorer can keep the previous extension mapped until the shell restarts.
-ren out\DockadiaTaskbarScene16.dll DockadiaTaskbarScene16.active-%RANDOM%-%RANDOM%.dll
+ren out\DockadiaTaskbarScene17.dll DockadiaTaskbarScene17.active-%RANDOM%-%RANDOM%.dll
 if errorlevel 1 goto failed
-move /y out\obj\DockadiaTaskbarScene16.dll out\DockadiaTaskbarScene16.dll >nul
+move /y out\obj\DockadiaTaskbarScene17.dll out\DockadiaTaskbarScene17.dll >nul
 if errorlevel 1 goto failed
 :build_app
 rc /nologo /fo out\obj\app.res src\app\app.rc

@@ -4,6 +4,7 @@
 #include <span>
 
 #include "scene_frame.hpp"
+#include "taskbar_edge.hpp"
 
 namespace dockadia {
 
@@ -23,6 +24,7 @@ struct SceneLayout {
     std::uintptr_t taskbarWindow{};
     bool secondary{};
     unsigned dpi{96};
+    TaskbarEdge edge{TaskbarEdge::Bottom};
     float Width() const { return static_cast<float>(pixelWidth) * SceneHeight / pixelHeight; }
     bool operator==(const SceneLayout&) const = default;
 };

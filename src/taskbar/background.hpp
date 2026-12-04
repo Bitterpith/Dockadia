@@ -16,12 +16,12 @@ bool TaskbarComponentMissing();
 
 class TaskbarBackground : public TaskbarIconAccess {
 public:
-    bool Connect(HWND taskbar, HWND owner);
+    bool Connect(HWND taskbar, HWND owner, TaskbarEdge edge);
     bool HasSurface(std::uint32_t scene) const { return surface_ && surface_.Info().scene == scene; }
     bool MatchesSurface(std::uint64_t id) const { return surface_ && surface_.Info().id == id; }
-    bool HasSize(int width, int height) const;
+    bool HasSize(int width, int height, TaskbarEdge edge) const;
     BackgroundReply ImageStatus(HWND owner) const;
-    bool Mount(HWND owner, std::uint32_t scene, int width, int height, std::span<const std::uint32_t> pixels);
+    bool Mount(HWND owner, std::uint32_t scene, int width, int height, TaskbarEdge edge, std::span<const std::uint32_t> pixels);
     bool Present(std::span<const std::uint32_t> pixels, const SceneFrame* sprites = nullptr);
     void ForgetSurface();
     bool SetTexture(HWND owner, unsigned index, const SceneAsset& asset, std::span<const std::byte> png);

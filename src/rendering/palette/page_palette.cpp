@@ -520,12 +520,22 @@ bool CaptureBand(Bitmap& image, HDC screen, RECT area, LONG edgeY) {
                       area.left,edgeY,area.right-area.left,1,SRCCOPY);
 }
 
-ColumnWeights ForegroundCoverage(HWND foreground, RECT area) {
+bool CapturePageBand(Bitmap& sample, PageStrip& strip, HDC screen, const SceneLayout& layout, RECT area) {
+    const LONG edgeY = std::max<LONG>(layout.monitorTop,layout.screenY-1);
+    RECT full{area.left,area.top,area.right,edgeY+1};
+    const auto source = strip.Prepare(screen,full,layout.edge);
+    const LONG dy = full.top-area.top;
+    RECT band{full.left,full.top,full.right,area.bottom+dy};
+    return source && CaptureBand(sample,source,band,edgeY+dy);
+}
+
+ColumnWeights ForegroundCoverage(HWND foreground, RECT area, TaskbarEdge edge) {
     ColumnWeights coverage{};
     RECT window{};
     RECT visible{};
     if (!foreground || (FAILED(DwmGetWindowAttribute(foreground,DWMWA_EXTENDED_FRAME_BOUNDS,&window,sizeof(window))) &&
                         !GetWindowRect(foreground,&window))) return coverage;
+    window = ToSceneRect(window,edge);
     const LONG width = area.right-area.left;
     if (!IntersectRect(&visible,&area,&window) || (visible.right-visible.left)*3 < width) return coverage;
     const float heightShare = static_cast<float>(visible.bottom-visible.top)/(area.bottom-area.top);
@@ -546,19 +556,22 @@ std::optional<PageColors> PagePaletteSampler::Update(const SceneLayout& layout) 
         foreground_ = foreground;
         nextSample_ = now + 300;
     }
-    if (now < nextSample_ || now < desktopSampleAfterMs) return std::nullopt;
+    const auto area = SamplingBand(layout,1,97);
+    const bool moved = !IsRectEmpty(&lastArea_) && (lastEdge_ != layout.edge || !EqualRect(&lastArea_,&area));
+    if ((!moved && now < nextSample_) || now < desktopSampleAfterMs) return std::nullopt;
+    lastArea_ = area;
+    lastEdge_ = layout.edge;
     nextSample_ = now + 550;
 
-    const auto area = SamplingBand(layout,1,97);
     std::optional<PageColors> page;
     if (const auto screen = GetDC(nullptr)) {
-        const bool captured = CaptureBand(sample_,screen,area,std::max<LONG>(layout.monitorTop,layout.screenY-1));
+        const bool captured = CapturePageBand(sample_,strip_,screen,layout,area);
         if (captured) GdiFlush();
         ReleaseDC(nullptr,screen);
         if (foreground != GetForegroundWindow()) return std::nullopt;
         if (captured) {
             const auto pixels = sample_.Pixels();
-            const auto coverage = ForegroundCoverage(foreground,area);
+            const auto coverage = ForegroundCoverage(foreground,area,layout.edge);
             if (std::ranges::equal(lastCapture_,pixels) && lastCoverage_ == coverage && accepted_) {
                 nextSample_ = now + 1'100;
                 return std::nullopt;
