@@ -21,8 +21,6 @@ namespace {
 
 using namespace beat_grid;
 
-constexpr float PitchDip = 20.5f;
-
 struct IdleStar {
     int cell;
     float age, peak, rise, fade;
@@ -43,6 +41,7 @@ public:
     void SetLayout(const SceneLayout& layout) override {
         if (layout.pixelWidth <= 0 || layout.pixelHeight <= 0) return;
         const bool schemeChanged = layout.light != layout_.light;
+        const bool styleChanged = layout.beatGridStyle != layout_.beatGridStyle;
         layout_ = layout;
         if (!width_) {
             paletteTarget_ = NeutralTaskbarPalette(layout.light);
@@ -57,9 +56,9 @@ public:
         const int margin = std::min(shortSide / 8, static_cast<int>(std::lround(2.5f * scale)));
         const int availableWidth = layout.pixelWidth - 2 * margin;
         const int availableHeight = layout.pixelHeight - 2 * margin;
-        const int rows = std::max(1, static_cast<int>(std::lround(availableHeight / (PitchDip * scale))));
+        const int rows = std::min(layout_.beatGridStyle == BeatGridStyle::FireworkTrio ? 3 : 2, availableHeight);
         const int pitch = std::max(1, std::min(availableHeight / rows, availableWidth));
-        if (layout.pixelWidth == width_ && layout.pixelHeight == height_ && rows == rows_ && pitch == pitch_) return;
+        if (!styleChanged && layout.pixelWidth == width_ && layout.pixelHeight == height_ && rows == rows_ && pitch == pitch_) return;
 
         width_ = layout.pixelWidth;
         height_ = layout.pixelHeight;
@@ -148,13 +147,17 @@ private:
 
     float CenterX(int column) const { return left_ + halfX_ + (column + .5f) * pitch_; }
 
+    bool LightsInPairs() const {
+        return layout_.beatGridStyle == BeatGridStyle::ClassicFireworkPair;
+    }
+
     void ResetMotion() {
         stars_.clear();
         const auto count = static_cast<std::size_t>(columns_) * rows_;
         stars_.reserve(std::max(std::size_t{1}, (count + 5) / 10));
         idleLevels_.assign(count, 0.f);
         glows_.assign(count, {});
-        const auto& geometry = motion_.Configure(columns_);
+        const auto& geometry = motion_.Configure(columns_, LightsInPairs() ? 1 : rows_, layout_.beatGridStyle);
         std::array<float, PadGeometry::RoleOrder.size()> centers{};
         for (std::size_t slot = 0; slot < centers.size(); ++slot) {
             const auto [first, last] = geometry.Bounds(static_cast<unsigned>(PadGeometry::RoleOrder[slot]));
@@ -292,35 +295,28 @@ private:
 
         bool changed = refreshedBase;
         activeLights_ = !stars_.empty();
-        const int pairHeight = std::min(2, rows_);
-        const int pairStart = (rows_ - pairHeight) / 2;
         constexpr float washGain = 1.35f;
         const float wash = ambient_ * washGain;
         const auto& field = motion_.Field();
         constexpr auto bodyRole = static_cast<unsigned>(audio::PadRole::Body);
         for (int column = 0; column < columns_; ++column) {
-            const auto& light = field[column];
-            const float level = std::accumulate(light.levels.begin(), light.levels.end(), 0.f);
-            const float core = std::accumulate(light.core.begin(), light.core.end(), 0.f);
-            const float wave = std::accumulate(light.wave.begin(), light.wave.end(), 0.f);
             const auto& paint = paints_[column];
             const auto& colors = paint.emission;
             const unsigned region = paint.ambientRegion;
             const float local = std::lerp(ambientLevels_[region], ambientLevels_[region + 1], paint.ambientBlend);
             const float pale = Ease((paint.colors.surface.l - .60f) / .20f);
             const float regionWash = std::lerp(.45f + .24f * local, .16f + .78f * local, pale);
-            const auto washOpacity = Weight(wash * (regionWash + .17f * light.diffuse));
-            const auto washColor = InterpolatePixel(colors.wash, colors.body, Weight(.84f * light.diffuse * washGain));
-            const auto background = WithAmbient({}, washColor, washOpacity);
-            const auto playing = WithAmbient(LocalGlow(colors, level, core, wave), washColor, washOpacity);
+            const float diffuse = field[column].diffuse;
+            const auto washOpacity = Weight(wash * (regionWash + .17f * diffuse));
+            const auto washColor = InterpolatePixel(colors.wash, colors.body, Weight(.84f * diffuse * washGain));
             for (int row = 0; row < rows_; ++row) {
                 const int cell = row * columns_ + column;
-                const bool paired = row >= pairStart && row < pairStart + pairHeight;
-                auto glow = paired ? playing : background;
-                if (const float idle = idleLevels_[cell]; idle > 0.f) {
-                    const float combined = paired ? level + std::max(0.f, idle - light.levels[bodyRole]) : idle;
-                    glow = WithAmbient(LocalGlow(colors, combined, paired ? core : 0.f, paired ? wave : 0.f), washColor, washOpacity);
-                }
+                const auto& light = field[LightsInPairs() ? column : cell];
+                const float level = std::accumulate(light.levels.begin(), light.levels.end(), 0.f);
+                const float core = std::accumulate(light.core.begin(), light.core.end(), 0.f);
+                const float wave = std::accumulate(light.wave.begin(), light.wave.end(), 0.f);
+                const float combined = level + std::max(0.f, idleLevels_[cell] - light.levels[bodyRole]);
+                const auto glow = WithAmbient(LocalGlow(colors, combined, core, wave), washColor, washOpacity);
                 activeLights_ |= glow.opacity != 0;
                 if (glow == glows_[cell] && !(refreshedBase && glow.opacity)) continue;
                 glows_[cell] = glow;

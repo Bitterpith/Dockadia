@@ -4,6 +4,7 @@
 #include <span>
 
 #include "scene_frame.hpp"
+#include "../themes/beat_grid/beat_grid_style.hpp"
 #include "taskbar_edge.hpp"
 
 namespace dockadia {
@@ -25,6 +26,7 @@ struct SceneLayout {
     bool secondary{};
     unsigned dpi{96};
     TaskbarEdge edge{TaskbarEdge::Bottom};
+    BeatGridStyle beatGridStyle{BeatGridStyle::ClassicFireworkPair};
     float Width() const { return static_cast<float>(pixelWidth) * SceneHeight / pixelHeight; }
     bool operator==(const SceneLayout&) const = default;
 };

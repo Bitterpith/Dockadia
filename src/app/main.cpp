@@ -47,18 +47,43 @@ constexpr auto PortableMissingComponent = L"缺少任务栏组件。请完整解
 using FrameClock = std::chrono::steady_clock;
 using FrameDeadline = FrameClock::time_point;
 
-std::wstring ReadScenePreference() {
+std::wstring ReadPreference(const wchar_t* key) {
     wchar_t command[64]{};
     DWORD bytes = sizeof(command);
-    if (RegGetValueW(HKEY_CURRENT_USER, PreferencesPath, ScenePreference, RRF_RT_REG_SZ,
+    if (RegGetValueW(HKEY_CURRENT_USER, PreferencesPath, key, RRF_RT_REG_SZ,
                      nullptr, command, &bytes) != ERROR_SUCCESS) return {};
     return command;
 }
 
-void WriteScenePreference(std::wstring_view command) {
+void WritePreference(const wchar_t* key, std::wstring_view command) {
     const std::wstring value(command);
     const auto bytes = static_cast<DWORD>((value.size() + 1) * sizeof(wchar_t));
-    RegSetKeyValueW(HKEY_CURRENT_USER, PreferencesPath, ScenePreference, REG_SZ, value.c_str(), bytes);
+    RegSetKeyValueW(HKEY_CURRENT_USER, PreferencesPath, key, REG_SZ, value.c_str(), bytes);
+}
+
+using dockadia::BeatGridStyle;
+constexpr auto StylePreference = L"BeatGridStyle";
+
+const wchar_t* StyleName(BeatGridStyle style) {
+    switch (style) {
+    case BeatGridStyle::FireworkPair: return L"pair";
+    case BeatGridStyle::FireworkTrio: return L"trio";
+    default: return L"classic-pair";
+    }
+}
+
+BeatGridStyle LoadBeatGridStyle() {
+    const auto scene = ReadPreference(ScenePreference);
+    if (scene == L"--beat-grid-classic" || scene == L"--beat-grid-classic-firework" || scene == L"--beat-grid-pair") {
+        const auto style = scene == L"--beat-grid-pair" ? BeatGridStyle::FireworkPair : BeatGridStyle::ClassicFireworkPair;
+        WritePreference(StylePreference, StyleName(style));
+        WritePreference(ScenePreference, L"--beat-grid");
+        return style;
+    }
+    const auto name = ReadPreference(StylePreference);
+    if (name == StyleName(BeatGridStyle::FireworkPair)) return BeatGridStyle::FireworkPair;
+    if (name == StyleName(BeatGridStyle::FireworkTrio)) return BeatGridStyle::FireworkTrio;
+    return BeatGridStyle::ClassicFireworkPair;
 }
 
 using winrt::Windows::ApplicationModel::StartupTask;
@@ -272,7 +297,7 @@ public:
             anyVisible |= exposed;
             const dockadia::SceneLayout layout{bounds.right - bounds.left, bounds.bottom - bounds.top,
                 light, leftAligned, {}, bounds.left, bounds.top, screen.top,
-                reinterpret_cast<std::uintptr_t>(target.window), target.secondary, GetDpiForWindow(target.window), edge};
+                reinterpret_cast<std::uintptr_t>(target.window), target.secondary, GetDpiForWindow(target.window), edge, beatGridStyle_};
             const bool running = target.scene.Refresh(target.background, window_, target.window, layout,
                                                        visible, exposed, verify);
             if (!exposed || target.scene.IsApplied(target.background)) target.unavailableSince = 0;
@@ -319,7 +344,7 @@ public:
         const auto scenes = dockadia::SceneCatalog();
         if (index >= scenes.size()) return;
         if (selected_ && selectedScene_ == index) {
-            if (remember) WriteScenePreference(scenes[index].command);
+            if (remember) WritePreference(ScenePreference, scenes[index].command);
             return;
         }
         std::vector<std::unique_ptr<dockadia::Scene>> prepared;
@@ -340,28 +365,33 @@ public:
         selectedScene_ = index;
         selected_ = true;
         if (scenes[index].glass) lastGlass_ = index;
-        if (remember) WriteScenePreference(scenes[index].command);
+        if (remember) WritePreference(ScenePreference, scenes[index].command);
         Refresh(true);
     }
 
     void TrayClick(LPARAM event) {
         if (menuOpen_) return;
-        if (event == WM_LBUTTONUP) {
-            POINT cursor{};
-            GetCursorPos(&cursor);
-            const auto monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONULL);
-            auto target = std::ranges::find(targets_, monitor, &TaskbarTarget::monitor);
-            if (target == targets_.end()) {
-                target = std::ranges::find(targets_, false, &TaskbarTarget::secondary);
-            }
-            if (target != targets_.end() && target->scene.Interact()) {
-                target->nextFrame = FrameClock::now();
-                ScheduleFrames();
-                return;
-            }
-        }
-        if (event == WM_RBUTTONUP || event == WM_LBUTTONUP) {
+        if (event == WM_RBUTTONUP) {
             ShowTrayMenu();
+            return;
+        }
+        if (event != WM_LBUTTONUP || !selected_) return;
+        if (dockadia::SceneCatalog()[selectedScene_].command == L"--beat-grid") {
+            beatGridStyle_ = NextBeatGridStyle(beatGridStyle_);
+            WritePreference(StylePreference, StyleName(beatGridStyle_));
+            Refresh();
+            return;
+        }
+        POINT cursor{};
+        GetCursorPos(&cursor);
+        const auto monitor = MonitorFromPoint(cursor, MONITOR_DEFAULTTONULL);
+        auto target = std::ranges::find(targets_, monitor, &TaskbarTarget::monitor);
+        if (target == targets_.end()) {
+            target = std::ranges::find(targets_, false, &TaskbarTarget::secondary);
+        }
+        if (target != targets_.end() && target->scene.Interact()) {
+            target->nextFrame = FrameClock::now();
+            ScheduleFrames();
         }
     }
 
@@ -585,6 +615,7 @@ private:
     UINT interval_{};
     bool menuOpen_{}, selected_{};
     std::list<TaskbarTarget> targets_;
+    BeatGridStyle beatGridStyle_{LoadBeatGridStyle()};
     std::size_t selectedScene_{}, lastGlass_{};
     FrameDeadline frameDeadline_{};
     HANDLE preciseTimer_{};
@@ -735,7 +766,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command, int) {
     if (entry != scenes.end()) {
         preview.SelectScene(scene, true);
     } else {
-        const auto saved = std::ranges::find(scenes, ReadScenePreference(), &dockadia::SceneEntry::command);
+        const auto saved = std::ranges::find(scenes, ReadPreference(ScenePreference), &dockadia::SceneEntry::command);
         preview.SelectScene(saved != scenes.end() ? static_cast<std::size_t>(saved - scenes.begin()) : DefaultSceneIndex, false);
     }
     bool failed = false;

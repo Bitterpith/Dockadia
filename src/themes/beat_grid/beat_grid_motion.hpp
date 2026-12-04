@@ -1,6 +1,7 @@
 #pragma once
 
 #include "audio/light_pad/light_pad_analysis.hpp"
+#include "beat_grid_style.hpp"
 #include "beat_grid_geometry.hpp"
 
 #include <algorithm>
@@ -11,7 +12,7 @@
 
 namespace dockadia::beat_grid {
 
-struct LightColumn {
+struct PadLight {
     std::array<float, 3> levels{}, core{}, wave{};
     float diffuse{};
 };
@@ -19,11 +20,13 @@ struct LightColumn {
 // Maps existing audio events and sustained sound to the pad layout.
 class PadMotion {
 public:
-    const PadGeometry& Configure(int columns) {
+    const PadGeometry& Configure(int columns, int rows, BeatGridStyle style) {
         *this = {};
         geometry_ = PadGeometry::ForColumns(columns);
-        field_.resize(columns);
-        strongestWave_.resize(columns);
+        rows_ = rows;
+        style_ = style;
+        field_.resize(columns * rows);
+        strongestWave_.resize(field_.size());
         pulses_.reserve(128);
         lanes_[Detail].direction = -1;
         return geometry_;
@@ -32,7 +35,7 @@ public:
     void Advance(const audio::LightPadFrame& frame, double now, float dt, std::span<const float> paleColumns = {}) {
         if (field_.empty()) return;
         if (frame.generation && frame.generation != generation_) {
-            Configure(geometry_.columns);
+            Configure(geometry_.columns, rows_, style_);
             generation_ = frame.generation;
         }
         time_ = std::max(time_, now);
@@ -62,19 +65,20 @@ public:
             }
             const bool ripple = event.time >= lane.nextRipple;
             if (ripple) lane.nextRipple = event.time + RippleCooldown;
-            pulses_.push_back({event.time, lane.column, role, std::clamp(event.strength, 0.f, 1.f), ripple});
+            const int row = rows_ == 2 ? static_cast<int>(lane.hits % 2) : rows_ / 2;
+            pulses_.push_back({event.time, lane.column, row, role, std::clamp(event.strength, 0.f, 1.f), ripple});
         }
         std::erase_if(pulses_, [this](const Pulse& pulse) { return time_ - pulse.time > TailSeconds; });
         Sample(paleColumns);
     }
 
-    const std::vector<LightColumn>& Field() const { return field_; }
+    const std::vector<PadLight>& Field() const { return field_; }
     double Time() const { return time_; }
 
 private:
     static constexpr auto Body = static_cast<unsigned>(audio::PadRole::Body);
     static constexpr auto Detail = static_cast<unsigned>(audio::PadRole::Detail);
-    static constexpr double TailSeconds = 1.3;
+    static constexpr double TailSeconds = 1.6;
     static constexpr double RippleCooldown = .18;
 
     struct Lane {
@@ -83,44 +87,52 @@ private:
         float level{}, from{};
         double movedAt{}, nextRipple{-RippleCooldown};
     };
-    struct Pulse { double time; int column; unsigned role; float strength; bool ripple; };
+    struct Pulse { double time; int column, row; unsigned role; float strength; bool ripple; };
 
     static float Position(const Lane& lane, double time) {
         const auto t = std::clamp(static_cast<float>((time - lane.movedAt) / .12), 0.f, 1.f);
         return std::lerp(lane.from, static_cast<float>(lane.column), t * t * (3.f - 2.f * t));
     }
 
-    void AddWave(int column, unsigned role, float value) {
-        field_[column].wave[role] += value;
-        auto& strongest = strongestWave_[column][role];
-        strongest = std::max(strongest, value);
+    int CenterCell(int column) const { return (rows_ / 2) * geometry_.columns + column; }
+
+    static float SmoothStep(float t) {
+        t = std::clamp(t, 0.f, 1.f);
+        return t * t * (3.f - 2.f * t);
     }
 
-    void SpreadWave(const Pulse& pulse, float age, float attack, float core, float amount, std::span<const float> paleColumns) {
-        // Measure the ripple in reference columns, then scale to the bar.
-        constexpr float full = .08f * PadGeometry::ReferenceColumns;
-        constexpr std::array baseReach{full, 3.5f, 2.25f};
-        constexpr std::array duration{.65f, .78f, .34f};
-        const unsigned role = pulse.role;
-        const float reach = 1.5f * baseReach[role];
-        const float radius = .18f + reach * age / duration[role];
-        const float edge = std::clamp((reach + 1.f - radius) / (1.f + .10f * reach), 0.f, 1.f);
-        const float strength = (role == Detail ? .23f : .25f) * pulse.strength * attack *
-                               std::exp(-age / (role == Detail ? .26f : .36f)) * edge * edge * (3.f - 2.f * edge);
-        const bool shellVisible = pulse.ripple && strength > .002f;
-        const float shoulder = role == 0 ? .12f * core * std::exp(-age / .14f) : 0.f;
-        if (!shellVisible && shoulder <= 0.f) return;
-        const float scale = std::max(1.5f / full, geometry_.scale);
-        const int extent = shellVisible ? static_cast<int>(std::ceil((reach + 3.f) * scale)) : 1;
-        for (int c = std::max(0, pulse.column - extent);
-             c <= std::min(geometry_.columns - 1, pulse.column + extent); ++c) {
-            const int distance = std::abs(c - pulse.column);
-            const float shell = (distance / scale - radius) / (role == Detail ? .62f : .83f);
-            // Narrow only the trailing flank after the crest has passed this pad.
-            const float tail = std::max(0.f, -shell - .65f);
-            const float damping = paleColumns.empty() ? 0.f : paleColumns[c];
-            const float ripple = shellVisible ? strength * std::exp(-.5f * shell * shell - damping * tail * tail) : 0.f;
-            AddWave(c, role, amount * (ripple + (distance == 1 ? shoulder : 0.f)));
+    void SpreadWave(const Pulse& pulse, float age, std::span<const float> paleColumns) {
+        if (!pulse.ripple || age <= 0.f) return;
+        constexpr std::array reachByRole{15.f, 11.f, 7.f};
+        constexpr std::array travelByRole{.82f, .90f, .52f};
+        const auto role = pulse.role;
+        const float reach = reachByRole[role] * (.68f + .32f * pulse.strength);
+        const float travel = travelByRole[role];
+        const float scale = std::max(.5f, geometry_.scale);
+        const int extent = static_cast<int>(std::ceil(reach * scale));
+        for (int row = 0; row < rows_; ++row) {
+            const float y = 1.9f * (row - pulse.row);
+            for (int c = std::max(0, pulse.column - extent);
+                 c <= std::min(geometry_.columns - 1, pulse.column + extent); ++c) {
+                const float x = (c - pulse.column) / scale;
+                const float distance = std::sqrt(x*x + y*y) / reach;
+                if (distance >= 1.f) continue;
+
+                // Travel starts quickly, then the outer embers drift to a stop.
+                const float arrival = travel * distance * (.58f + .42f * distance);
+                const float elapsed = age - arrival;
+                const float rise = .095f + .055f * distance;
+                const float pale = paleColumns.empty() ? 0.f : paleColumns[c];
+                const float fall = (.26f + .17f * distance) * (1.f - .15f * pale);
+                if (elapsed <= 0.f || elapsed >= rise + fall) continue;
+                const float envelope = elapsed < rise ? SmoothStep(elapsed / rise) :
+                    1.f - SmoothStep((elapsed - rise) / fall);
+                const float rim = 1.f - SmoothStep((distance - .63f) / .37f);
+                const float value = .65f * pulse.strength * envelope * rim / (1.f + distance);
+                const int cell = row * geometry_.columns + c;
+                field_[cell].wave[role] += value;
+                strongestWave_[cell][role] = std::max(strongestWave_[cell][role], value);
+            }
         }
     }
 
@@ -137,7 +149,10 @@ private:
              c <= std::min(geometry_.columns - 1, pulse.column + extent); ++c) {
             const float distance = (c - pulse.column) / reach;
             const float shape = 1.f - distance * distance;
-            field_[c].diffuse = std::max(field_[c].diffuse, peak * shape * shape);
+            for (int row = 0; row < rows_; ++row) {
+                auto& diffuse = field_[row * geometry_.columns + c].diffuse;
+                diffuse = std::max(diffuse, peak * shape * shape);
+            }
         }
     }
 
@@ -156,13 +171,15 @@ private:
     }
 
     void Sample(std::span<const float> paleColumns) {
-        std::fill(field_.begin(), field_.end(), LightColumn{});
+        std::fill(field_.begin(), field_.end(), PadLight{});
         std::fill(strongestWave_.begin(), strongestWave_.end(), std::array<float, 3>{});
-        constexpr float brightness = 2.5f;
+        const bool classicStrike = style_ == BeatGridStyle::ClassicFireworkPair;
+        const float fireworkAccent = style_ == BeatGridStyle::FireworkPair ? .64f : .48f;
+        const float centerAccent = classicStrike ? 2.5f : fireworkAccent;
         constexpr float softGlow = 1.85f;
 
-        field_[lanes_[0].column].levels[0] = .035f * lanes_[0].level * softGlow;
-        field_[lanes_[Detail].column].levels[Detail] = .025f * lanes_[Detail].level * softGlow;
+        field_[CenterCell(lanes_[0].column)].levels[0] = .035f * lanes_[0].level * softGlow;
+        field_[CenterCell(lanes_[Detail].column)].levels[Detail] = .025f * lanes_[Detail].level * softGlow;
         const auto& body = lanes_[Body];
         const float at = Position(body, time_);
         // Play the rise above the running level as a soft swell around the
@@ -174,31 +191,34 @@ private:
         for (int c = std::max(0, static_cast<int>(std::floor(at)) - extent);
              c <= std::min(geometry_.columns - 1, static_cast<int>(std::ceil(at)) + extent); ++c) {
             const float x = (c - at) / width;
-            field_[c].levels[Body] += swell * std::exp(-.5f * x * x);
+            field_[CenterCell(c)].levels[Body] += swell * std::exp(-.5f * x * x);
         }
 
         for (const auto& pulse : pulses_) {
             const float age = static_cast<float>(time_ - pulse.time);
             if (age < 0.f) continue;
-            const float attack = 1.f - std::exp(-age / .018f);
-            const float core = pulse.strength * attack * std::exp(-age / (pulse.role == Body ? .32f : .24f));
-            auto& light = field_[pulse.column];
-            const float visible = brightness * core;
+            const float attack = 1.f - std::exp(-age / (classicStrike ? .018f : .032f));
+            const float decay = classicStrike ? (pulse.role == Body ? .32f : .24f) : (pulse.role == Body ? .18f : .15f);
+            const float core = pulse.strength * attack * std::exp(-age / decay);
+            auto& light = field_[pulse.row * geometry_.columns + pulse.column];
+            const float visible = centerAccent * core;
             light.levels[pulse.role] += visible;
             light.core[pulse.role] += visible;
-            SpreadWave(pulse, age, attack, core, softGlow, paleColumns);
+            SpreadWave(pulse, age, paleColumns);
             if (pulse.ripple) SpreadDiffuse(pulse, age);
         }
         BlendWaveTails();
     }
 
+    BeatGridStyle style_{BeatGridStyle::FireworkTrio};
+    int rows_{};
     PadGeometry geometry_;
     std::uint64_t generation_{}, lastId_{};
     double time_{};
     float bodyReference_{};
     std::array<Lane, 3> lanes_{};
     std::vector<Pulse> pulses_;
-    std::vector<LightColumn> field_;
+    std::vector<PadLight> field_;
     std::vector<std::array<float, 3>> strongestWave_;
 };
 
