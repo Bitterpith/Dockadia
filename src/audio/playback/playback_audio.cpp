@@ -18,6 +18,7 @@
 #include <memory>
 #include <string>
 #include <system_error>
+#include <vector>
 
 namespace dockadia {
 namespace {
@@ -69,6 +70,17 @@ private:
     ComPtr<IAudioClient> client_;
 };
 
+bool CopyCapturePacket(BYTE* destination, const BYTE* source, std::size_t bytes) noexcept {
+    __try {
+        std::memcpy(destination, source, bytes);
+        return true;
+    } __except ((GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION &&
+                 GetExceptionInformation()->ExceptionRecord->ExceptionInformation[0] == 0)
+                    ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        return false;
+    }
+}
+
 template<class Sample>
 Sample ReadSample(const BYTE* bytes) {
     Sample value{};
@@ -97,7 +109,7 @@ float DecodeSample(const BYTE* bytes, SampleFormat format) {
 
 class PlaybackMeter {
 public:
-    bool Configure(const WAVEFORMATEX& format) {
+    bool Configure(const WAVEFORMATEX& format, UINT32 bufferFrames) {
         WORD tag = format.wFormatTag;
         if (tag == WAVE_FORMAT_EXTENSIBLE) {
             if (format.cbSize < sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX)) return false;
@@ -120,12 +132,14 @@ public:
         }
         sampleBytes_ = format.wBitsPerSample / 8;
         frameBytes_ = format.nBlockAlign;
-        if (!format.nSamplesPerSec || !format.nChannels || frameBytes_ < sampleBytes_ * format.nChannels)
+        if (!bufferFrames || !format.nSamplesPerSec || !format.nChannels ||
+            frameBytes_ < sampleBytes_ * format.nChannels)
             return false;
         channels_ = format.nChannels;
         sampleRate_ = format.nSamplesPerSec;
         leftWeight_ = 1.f / static_cast<float>((format.nChannels + 1) / 2);
         rightWeight_ = 1.f / static_cast<float>(std::max(1, format.nChannels / 2));
+        packet_.resize(static_cast<std::size_t>(bufferFrames) * frameBytes_);
         return true;
     }
 
@@ -135,6 +149,7 @@ public:
         if (analyzeLightPad && !analyzingLightPad_) lightPad_.Configure(sampleRate_);
         analyzingLightPad_ = analyzeLightPad;
         analyzingSpectrum_ = analyzeSpectrum;
+        const bool analyze = analyzeSpectrum || analyzeLightPad;
         unsigned samples{};
         float overall{};
         for (;;) {
@@ -145,12 +160,24 @@ public:
             UINT32 frames{};
             DWORD flags{};
             if (FAILED(capture.GetBuffer(&data, &frames, &flags, nullptr, nullptr))) return false;
+
+            const bool hasSamples = analyze && data && !(flags & AUDCLNT_BUFFERFLAGS_SILENT);
+            if (hasSamples) {
+                const auto bytes = static_cast<std::size_t>(frames) * frameBytes_;
+                if (bytes > packet_.size() || !CopyCapturePacket(packet_.data(), data, bytes)) {
+                    capture.ReleaseBuffer(0);
+                    return false;
+                }
+            }
+            if (FAILED(capture.ReleaseBuffer(frames))) return false;
+
             if (analyzeLightPad && (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY))
                 lightPad_.Configure(sampleRate_);
             if (analyzeSpectrum && (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY)) spectrum_.Reset();
-            if ((analyzeSpectrum || analyzeLightPad) && data && !(flags & AUDCLNT_BUFFERFLAGS_SILENT)) {
-                for (UINT32 frame = 0; frame < frames; ++frame, data += frameBytes_) {
-                    const BYTE* sample = data;
+            if (hasSamples) {
+                const BYTE* frameData = packet_.data();
+                for (UINT32 frame = 0; frame < frames; ++frame, frameData += frameBytes_) {
+                    const BYTE* sample = frameData;
                     float sides[2]{};
                     for (unsigned i = 0; i < channels_; ++i) {
                         const float value = DecodeSample(sample, format_);
@@ -160,10 +187,9 @@ public:
                     }
                     Push(sides[0]*leftWeight_, channels_ == 1 ? sides[0] : sides[1]*rightWeight_);
                 }
-            } else if (analyzeSpectrum || analyzeLightPad) {
+            } else if (analyze) {
                 for (UINT32 frame = 0; frame < frames; ++frame) Push(0.f, 0.f);
             }
-            if (FAILED(capture.ReleaseBuffer(frames))) return false;
             samples += frames * channels_;
         }
         updated = samples != 0;
@@ -187,6 +213,7 @@ private:
     PlaybackSpectrum spectrum_;
     audio::LightPadAnalysis lightPad_;
     PlaybackReference reference_;
+    std::vector<BYTE> packet_;
     SampleFormat format_{};
     unsigned sampleBytes_{}, frameBytes_{}, sampleRate_{}, channels_{};
     float leftWeight_{}, rightWeight_{};
@@ -210,9 +237,11 @@ bool ReadStream(IAudioClient& client, const WAVEFORMATEX& format, DWORD streamFl
     ComPtr<IAudioCaptureClient> capture;
     const UniqueEvent ready(CreateEventW(nullptr, FALSE, FALSE, nullptr), CloseHandle);
     PlaybackMeter meter;
-    if (!ready || !meter.Configure(format) ||
+    UINT32 bufferFrames{};
+    if (!ready ||
         FAILED(client.Initialize(AUDCLNT_SHAREMODE_SHARED,
             AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK | streamFlags, 0, 0, &format, nullptr)) ||
+        FAILED(client.GetBufferSize(&bufferFrames)) || !meter.Configure(format, bufferFrames) ||
         FAILED(client.SetEventHandle(ready.get())) ||
         FAILED(client.GetService(IID_PPV_ARGS(&capture))) || FAILED(client.Start())) return false;
 
