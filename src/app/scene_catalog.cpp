@@ -1,5 +1,6 @@
 #include "scene_catalog.hpp"
 
+#include "themes/default_background/default_background.hpp"
 #include "themes/glass/glass.hpp"
 #include "themes/watercolor_aquarium/motion.hpp"
 #include "themes/watercolor_aquarium/resources.h"
@@ -65,6 +66,7 @@ std::unique_ptr<Scene> MakeAquarium() { return std::make_unique<AquariumScene>()
 std::unique_ptr<Scene> MakePond() { return std::make_unique<PondScene>(); }
 
 constexpr SceneEntry Catalog[]{
+    {L"--default", L"默认", MakeDefaultBackground, 7},
     {L"--mist-glow", L"流光", MakeMistGlow, 0},
     {L"--beat-grid", L"打击垫", MakeBeatGrid, 6},
     {L"--frosted", L"毛玻璃", MakeFrostedGlass, 1, true},

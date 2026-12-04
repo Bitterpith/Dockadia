@@ -5,6 +5,7 @@
 #include "beat_grid.hpp"
 #include "beat_grid_art.hpp"
 #include "beat_grid_motion.hpp"
+#include "rendering/palette/page_palette.hpp"
 #include "rendering/sprite_pixels.hpp"
 #include "audio/playback/playback_audio.hpp"
 
@@ -44,12 +45,12 @@ public:
         const bool schemeChanged = layout.light != layout_.light;
         layout_ = layout;
         if (!width_) {
-            paletteTarget_ = DefaultPalette(layout.light);
+            paletteTarget_ = NeutralTaskbarPalette(layout.light);
             std::seed_seq seed{static_cast<unsigned>(GetTickCount64()), static_cast<unsigned>(layout.screenX),
                                static_cast<unsigned>(layout.screenY), static_cast<unsigned>(layout.pixelWidth)};
             random_.seed(seed);
         } else if (schemeChanged && !sampled_) {
-            RetargetPalette(DefaultPalette(layout.light));
+            RetargetPalette(NeutralTaskbarPalette(layout.light));
         }
         const float scale = static_cast<float>(std::max(96u, layout.dpi)) / 96.f;
         const int shortSide = std::min(layout.pixelWidth, layout.pixelHeight);
@@ -194,7 +195,7 @@ private:
         const float time = paletteTime_ / PageColorTransitionSeconds;
         for (int column = 0; column < columns_; ++column) {
             const float position = CenterX(column) / width_;
-            const auto target = ColorsAt(paletteTarget_, position);
+            const ColumnPalette target{TaskbarSurfaceAt(paletteTarget_, position)};
             const auto colors = time >= 1.f ? target :
                 MixPalette(paletteFrom_[column], target, PageColorBlend(time, PageColorDelay(position)));
             const auto material = MakeMaterial(colors);

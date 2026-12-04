@@ -14,7 +14,7 @@ struct PageColors {
     bool operator==(const PageColors&) const = default;
 };
 
-inline constexpr float PageColorTransitionSeconds = 1.25f;
+inline constexpr float PageColorTransitionSeconds = .75f;
 
 inline float PageEase(float value) {
     const float t = std::clamp(value, 0.f, 1.f);

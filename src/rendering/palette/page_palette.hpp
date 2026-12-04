@@ -8,17 +8,19 @@
 
 namespace dockadia {
 
+inline constexpr int PageSampleColumns = 48;
+
 class PagePaletteSampler {
 public:
     std::optional<PageColors> Update(const SceneLayout& layout);
 
 private:
-    Bitmap sample_, seamSample_;
+    Bitmap sample_;
+    std::vector<std::uint32_t> lastCapture_;
+    std::array<float,PageSampleColumns> lastCoverage_{};
     HWND foreground_{};
-    std::array<HWND, SeamColors{}.size()> lastSources_{};
-    ULONGLONG nextSample_{}, holdUntil_{};
-    std::vector<std::uint32_t> lastPixels_, lastSeamPixels_;
-    std::optional<PageColors> measured_, accepted_;
+    ULONGLONG nextSample_{};
+    std::optional<PageColors> accepted_;
 };
 
 }

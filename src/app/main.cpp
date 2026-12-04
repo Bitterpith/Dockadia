@@ -34,6 +34,7 @@ constexpr UINT_PTR SceneTimer = 2;
 constexpr UINT ExitCommand = 1;
 constexpr UINT StartupMenuCommand = 6;
 constexpr UINT SceneCommand = 100;
+constexpr std::size_t DefaultSceneIndex = 0;
 constexpr auto PreferencesPath = L"Software\\Dockadia";
 constexpr auto StartupPath = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr auto StartupValue = L"Dockadia";
@@ -431,7 +432,9 @@ public:
         PostMessageW(window_, RefreshMessage, 0, 0);
         if (command >= SceneCommand && command - SceneCommand < scenes.size()) {
             const auto index = command - SceneCommand;
-            SelectScene(selected_ && index == selectedScene_ && !scenes[index].glass ? lastGlass_ : index, true);
+            const bool returnToGlass = selected_ && index == selectedScene_ &&
+                index != DefaultSceneIndex && !scenes[index].glass;
+            SelectScene(returnToGlass ? lastGlass_ : index, true);
             return;
         }
         switch (command) {
@@ -704,7 +707,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR command, int) {
         preview.SelectScene(scene, true);
     } else {
         const auto saved = std::ranges::find(scenes, ReadScenePreference(), &dockadia::SceneEntry::command);
-        preview.SelectScene(saved != scenes.end() ? static_cast<std::size_t>(saved - scenes.begin()) : 0, false);
+        preview.SelectScene(saved != scenes.end() ? static_cast<std::size_t>(saved - scenes.begin()) : DefaultSceneIndex, false);
     }
     bool failed = false;
     for (;;) {

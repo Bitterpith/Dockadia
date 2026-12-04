@@ -1,17 +1,17 @@
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include "page_palette.hpp"
+#include "taskbar_surface.hpp"
 
 #include <dwmapi.h>
-#include <algorithm>
-#include <string_view>
 
 namespace dockadia {
 namespace {
 
-constexpr int SampleWidth = 80, SampleHeight = 32;
-constexpr int SeamWidth = static_cast<int>(SeamColors{}.size()) * 8, SeamHeight = 8;
-using SampleColors = std::array<Oklab, SampleWidth*SampleHeight>;
+// Sample the visible page in physical screen coordinates. Each depth step is
+// about 3 DIPs. Keep separate taps so a resize does not blend text into the page.
+constexpr int ColumnCount = PageSampleColumns, Taps = 5, DepthRows = 32;
+constexpr int SampleWidth = ColumnCount*Taps;
 
 struct ColorCluster {
     Oklab sum{};
@@ -24,265 +24,517 @@ struct ColorCluster {
         weight += amount;
     }
 
-    Oklab Mean() const { return weight > 0.f ? Oklab{sum.l/weight, sum.a/weight, sum.b/weight} : Oklab{}; }
+    Oklab Mean() const { return {sum.l/weight, sum.a/weight, sum.b/weight}; }
 };
 
-template <int Width, int Height>
-Oklab SurfaceColor(const std::array<Oklab, Width * Height>& samples, int first, int last, int firstRow,
-                   int rowStep, int columnStep, float radius, int lastRow = Height, float nearBias = 3.f,
-                   std::span<const bool> validColumns = {}) {
-    // Estimate the dominant surface near the seam. Text, controls and artwork that
-    // differ from that surface do not enter its average.
+struct ColumnColor {
+    Oklab color{};
+    float coverage{};
+    float darkening{};
+};
+
+using Columns = std::array<ColumnColor, ColumnCount>;
+using ColumnWeights = std::array<float, ColumnCount>;
+using Mask = std::array<bool,ColumnCount>;
+
+ColumnColor ReadRow(const std::uint32_t* pixels) {
+    std::array<Oklab,Taps> colors;
+    std::transform(pixels,pixels+Taps,colors.begin(),ToOklab);
     ColorCluster best;
-    for (int seedY = firstRow; seedY < lastRow; seedY += rowStep) {
-        for (int seedX = first; seedX < last; seedX += columnStep) {
-            if (!validColumns.empty() && !validColumns[seedX]) continue;
-            const auto seed = samples[seedY*Width + seedX];
-            ColorCluster cluster;
-            for (int y = firstRow; y < lastRow; ++y) {
-                const float proximity = 1.f + nearBias*(y-firstRow)/std::max(1,lastRow-firstRow-1);
-                for (int x = first; x < last; ++x) {
-                    if (!validColumns.empty() && !validColumns[x]) continue;
-                    const auto color = samples[y*Width + x];
-                    const float affinity = 1.f - ColorDistanceSquared(color,seed)/(radius*radius);
-                    if (affinity > 0.f) cluster.Add(color,affinity*proximity);
-                }
-            }
-            if (cluster.weight > best.weight) best = cluster;
+    for (const auto seed : colors) {
+        ColorCluster group;
+        for (const auto color : colors) {
+            if (ColorDistanceSquared(color,seed) <= .026f*.026f) group.Add(color,1.f);
         }
+        if (group.weight > best.weight) best = group;
     }
-    return best.Mean();
+    return {best.Mean(),best.weight/Taps};
 }
 
-float ColorSupport(Oklab color, Oklab reference) {
-    const float distance = std::sqrt(ColorDistanceSquared(color,reference));
-    return 1.f - PageEase((distance - .025f)/.085f);
-}
+ColumnColor ReadColumn(std::span<const std::uint32_t> pixels, int x) {
+    std::array<ColumnColor,DepthRows> rows;
+    std::array<float,DepthRows> votes;
+    float depthWeight = 1.f, available = 0.f;
+    for (int d = 0; d < DepthRows; ++d) {
+        rows[d] = ReadRow(pixels.data()+(DepthRows-1-d)*SampleWidth+x*Taps);
+        votes[d] = depthWeight*rows[d].coverage;
+        available += depthWeight;
+        depthWeight *= .86f;
+    }
 
-Oklab ColumnSurface(const SampleColors& samples, int first, int last, Oklab shared) {
-    constexpr float radius = .055f;
-    ColorCluster best;
-    float bestScore = -1.f;
-    const auto consider = [&](Oklab seed) {
-        ColorCluster cluster;
-        float minimum = 1.f;
-        constexpr int bandCount = 6;
-        for (int band = 0; band < bandCount; ++band) {
-            const int top = band*SampleHeight/bandCount, bottom = (band+1)*SampleHeight/bandCount;
-            float coverage = 0.f;
-            for (int y = top; y < bottom; ++y) {
-                for (int x = first; x < last; ++x) {
-                    const auto color = samples[y*SampleWidth+x];
-                    const float affinity = 1.f - ColorDistanceSquared(color,seed)/(radius*radius);
-                    if (affinity > 0.f) {
-                        cluster.Add(color,affinity);
-                        coverage += affinity;
-                    }
-                }
-            }
-            minimum = std::min(minimum, coverage/((last-first)*(bottom-top)));
-        }
-        const float area = cluster.weight/((last-first)*SampleHeight);
-        const float acrossPage = std::max(0.f, 1.f - ColorDistanceSquared(seed,shared)/(.065f*.065f));
-        // Trust areas that persist through the column, or agree with colour
-        // seen across the page in the spaces between unrelated content.
-        const float score = .56f*area + .44f*minimum + .44f*acrossPage;
+    // A surface needs some depth to outvote a thin rule or scrollbar. Beyond
+    // that point a large window higher up cannot take over the adjoining band.
+    float bestScore = 0.f;
+    Oklab seed{};
+    for (const auto& row : rows) {
+        float score = 0.f;
+        for (int d = 0; d < DepthRows; ++d)
+            if (ColorDistanceSquared(row.color,rows[d].color) <= .034f*.034f) score += votes[d];
         if (score > bestScore) {
             bestScore = score;
-            best = cluster;
+            seed = row.color;
         }
-    };
-    consider(shared);
-    for (int y = 0; y < SampleHeight; y += 2)
-        for (int x = first; x < last; x += 2)
-            consider(samples[y*SampleWidth+x]);
-    return best.weight > 0.f ? best.Mean() : shared;
-}
-
-using SeamSources = std::array<HWND, SeamColors{}.size()>;
-
-PageColors ReadTaskbarColors(std::span<const std::uint32_t> pixels, std::span<const std::uint32_t> edgePixels,
-                           const SeamSources& sources) {
-    SampleColors samples;
-    std::array<Oklab, SeamWidth * SeamHeight> edgeSamples;
-    std::transform(pixels.begin(), pixels.end(), samples.begin(), ToOklab);
-    std::transform(edgePixels.begin(), edgePixels.end(), edgeSamples.begin(), ToOklab);
-
-    constexpr int count = static_cast<int>(SeamColors{}.size());
-    constexpr int step = SeamWidth / count;
-    SeamColors backgrounds, edges, sharedColors;
-    std::array<float, count> gradients{};
-    for (int i = 0; i < count; ++i) {
-        int found = 0;
-        while (found < i && sources[found] != sources[i]) ++found;
-        if (found < i) {
-            sharedColors[i] = sharedColors[found];
-        } else {
-            std::array<bool, SampleWidth> valid{};
-            for (int x = 0; x < SampleWidth; ++x)
-                valid[x] = sources[std::min(count-1, ((x+1)*count-1)/SampleWidth)] == sources[i];
-            sharedColors[i] = SurfaceColor<SampleWidth, SampleHeight>(samples, 0, SampleWidth, 0, 3, 3, .065f,
-                                                                     SampleHeight, 0.f, valid);
-        }
-        const int first = i*SampleWidth/count;
-        const int last = (i+1)*SampleWidth/count;
-        const auto background = backgrounds[i] = ColumnSurface(samples, first, last, sharedColors[i]);
-        const auto edge = edges[i] = SurfaceColor<SeamWidth, SeamHeight>(edgeSamples, i*step, (i+1)*step, 0, 2, 2, .054f);
-        std::array<Oklab, 3> bands;
-        for (int band = 0; band < 3; ++band) {
-            bands[band] = SurfaceColor<SampleWidth, SampleHeight>(samples, first, last, band*SampleHeight/3, 2, 2,
-                                                                 .055f, (band+1)*SampleHeight/3, 0.f);
-        }
-
-        const auto [upper, middle, lower] = bands;
-        const auto continuation = MixOklab(upper,middle,2.f);
-        // An edge colour far from the base can still extend a gentle gradient.
-        const float backed = std::max({ColorSupport(upper,background), ColorSupport(middle,background),
-                                       ColorSupport(lower,background)});
-        gradients[i] = backed*ColorSupport(lower,continuation)*ColorSupport(edge,lower);
     }
 
-    PageColors page;
-    auto& seam = page.seam.emplace();
-    for (int i = 0; i < count; ++i) {
-        const auto background = backgrounds[i], edge = edges[i];
-        float support = gradients[i];
-        if (i > 0 && i + 1 < count &&
-            sources[i-1] == sources[i] && sources[i+1] == sources[i]) {
-            const auto left = backgrounds[i-1], right = backgrounds[i+1];
-            const auto across = MixOklab(left,right,.5f);
-            support = std::max(support, ColorSupport(left,right)*ColorSupport(edge,across));
+    ColorCluster edge;
+    float proximity = 1.f;
+    for (int d = 0; d < DepthRows; ++d) {
+        if (ColorDistanceSquared(seed,rows[d].color) <= .034f*.034f)
+            edge.Add(rows[d].color,proximity*votes[d]);
+        proximity *= .55f;
+    }
+    const auto color = edge.Mean();
+    // Measure smooth darkening towards an upper edge. A sharp border or a
+    // different hue supplies no estimate of a shadow on this surface.
+    std::array<float,5> darkening{};
+    for (int d = 4; d <= 8; ++d) {
+        const auto upper = rows[d].color, half = rows[d/2].color;
+        const float loss = rows[0].color.l-upper.l;
+        const Oklab chromaShift{0.f,color.a-upper.a,color.b-upper.b};
+        if (loss > 0.f && loss < .15f && ColorDistanceSquared(color,rows[0].color) < .025f*.025f &&
+            ColorDistanceSquared(chromaShift,{}) < .014f*.014f &&
+            half.l < rows[0].color.l-.16f*loss && half.l > upper.l+.16f*loss)
+            darkening[d-4] = loss*6.f/d;
+    }
+    std::ranges::sort(darkening);
+    return {color,bestScore/available,darkening[2]};
+}
+
+void CorrectShadows(Columns& columns) {
+    constexpr float noise = .003f;
+    for (int first = 0; first < ColumnCount;) {
+        if (columns[first].darkening < noise) { ++first; continue; }
+        int end = first+1;
+        while (end < ColumnCount && columns[end].darkening >= noise &&
+               ColorDistanceSquared(columns[end-1].color,columns[end].color) < .06f*.06f) ++end;
+        float covariance = 0.f, variance = 0.f;
+        const auto observe = [&](int outside, int edge, int step) {
+            if (outside < 0 || outside >= ColumnCount || columns[outside].darkening >= noise ||
+                columns[outside].coverage < .50f) return;
+            const auto clear = columns[outside].color;
+            // Continue the exposed lateral slope before measuring the drop.
+            // Otherwise a real light-to-dark gradient biases the shadow estimate.
+            int outerColumn = outside;
+            for (int k = 0; k < 2; ++k) {
+                const int next = outerColumn-step;
+                if (next < 0 || next >= ColumnCount || columns[next].darkening >= noise ||
+                    columns[next].coverage < .50f || ColorDistanceSquared(columns[next].color,columns[outerColumn].color) > .025f*.025f) break;
+                outerColumn = next;
+            }
+            for (int k = 0; k < std::min(6,end-first); ++k) {
+                const int x = edge+step*k;
+                const auto& shaded = columns[x];
+                const float distance = outerColumn == outside ? 0.f : static_cast<float>(x-outerColumn)/(outside-outerColumn);
+                const auto expected = outerColumn == outside ? clear : MixOklab(columns[outerColumn].color,clear,distance);
+                const Oklab hue{0.f,expected.a-shaded.color.a,expected.b-shaded.color.b};
+                const float lift = expected.l-shaded.color.l;
+                if (ColorDistanceSquared(hue,{}) > .012f*.012f || std::abs(lift) > shaded.darkening+.012f) break;
+                covariance += shaded.darkening*lift;
+                variance += shaded.darkening*shaded.darkening;
+            }
+        };
+        observe(first-1,first,1);
+        observe(end,end-1,-1);
+        if (variance >= .012f*.012f) {
+            // Only remove the lightness loss corroborated by an exposed side.
+            const float scale = std::clamp(covariance/variance,0.f,1.4f);
+            for (int i = first; i < end; ++i)
+                columns[i].color.l = std::min(1.f,columns[i].color.l+std::min(.06f,scale*columns[i].darkening));
         }
-        seam[i] = MixOklab(background,edge,std::lerp(ColorSupport(edge,background),1.f,support));
+        first = end;
+    }
+}
+
+Oklab RepeatedColor(std::span<const std::uint32_t> pixels) {
+    // When no colour occupies much of the adjoining width, a gutter can be
+    // thinner than one column. Count its individual taps at several heights.
+    const auto bin = [](std::uint32_t p) {
+        return ((p>>12)&0xf00u) | ((p>>8)&0xf0u) | ((p>>4)&0x0fu);
+    };
+    std::array<float,4096> votes{};
+    float depth = 1.f;
+    for (int d = 0; d < DepthRows; ++d) {
+        for (auto p : pixels.subspan((DepthRows-1-d)*SampleWidth,SampleWidth)) votes[bin(p)] += depth;
+        depth *= .97f;
+    }
+    const auto winner = static_cast<unsigned>(std::ranges::max_element(votes)-votes.begin());
+    ColorCluster group;
+    for (auto p : pixels)
+        if (bin(p) == winner) group.Add(ToOklab(p),1.f);
+    return group.Mean();
+}
+
+std::optional<Oklab> DominantColor(const Columns& columns, const ColumnWeights& foreground, const Mask& support) {
+    Oklab best{};
+    float bestScore = 0.f, bestWeight = 0.f;
+    for (int i = 0; i < ColumnCount; ++i) {
+        if (!support[i]) continue;
+        const auto& seed = columns[i];
+        float weight = 0.f, focused = 0.f, deviation = 0.f;
+        for (int x = 0; x < ColumnCount; ++x) {
+            const auto& column = columns[x];
+            if (!support[x]) continue;
+            const float distance = std::sqrt(ColorDistanceSquared(column.color,seed.color));
+            if (distance > .042f) continue;
+            weight += column.coverage;
+            deviation += distance*column.coverage;
+            focused += column.coverage*foreground[x];
+        }
+        // Geometry may settle a close vote within one column.
+        const float score = weight + .75f*focused/weight - deviation;
+        if (score > bestScore) {
+            best = seed.color;
+            bestWeight = weight;
+            bestScore = score;
+        }
+    }
+    if (bestWeight < std::ranges::count(support,true)*.37f) return std::nullopt;
+    return best;
+}
+
+using Runs = std::array<int,ColumnCount>;
+
+Runs ContinuousRuns(const Columns& columns) {
+    Runs runs{};
+    ColumnWeights delta{};
+    for (int x = 1; x < ColumnCount; ++x)
+        delta[x] = std::sqrt(ColorDistanceSquared(columns[x].color,columns[x-1].color));
+    for (int x = 1; x < ColumnCount; ++x) {
+        std::array<float,6> around{};
+        int count = 0;
+        for (int k = std::max(1,x-3); k <= std::min(ColumnCount-1,x+3); ++k)
+            if (k != x) around[count++] = delta[k];
+        std::sort(around.begin(),around.begin()+count);
+        const float typical = around[(count-1)/2];
+        runs[x] = runs[x-1] + (delta[x] > std::max(.009f,3.5f*typical));
+    }
+    return runs;
+}
+
+struct Span {
+    int first{}, last{};
+    float weight{};
+};
+
+Oklab Slope(const Columns& columns, int from, int to) {
+    const auto a = columns[from].color, b = columns[to].color;
+    const float width = static_cast<float>(std::max(1,to-from));
+    return {(b.l-a.l)/width,(b.a-a.a)/width,(b.b-a.b)/width};
+}
+
+bool CanJoin(const Columns& columns, Span left, Span right) {
+    const int a = left.last, b = right.first;
+    const auto direction = Slope(columns,a,b);
+    const float speed = std::sqrt(ColorDistanceSquared(direction,{}));
+    if (speed == 0.f) return true;
+    const auto along = [&](Oklab slope) {
+        return (slope.l*direction.l+slope.a*direction.a+slope.b*direction.b)/speed;
+    };
+    const float approach = along(Slope(columns,std::max(left.first,a-5),a));
+    const float exit = along(Slope(columns,b,std::min(right.last,b+5)));
+    // Across a hole, allow the colour to advance at a rate actually seen on
+    // either bank. An abrupt change between neighbours has almost no distance.
+    return speed <= .007f/(b-a) + .0012f + 2.f*std::max({0.f,approach,exit});
+}
+
+struct Surface {
+    Mask support{};
+    bool gradient{};
+};
+
+Surface FindSurface(const Columns& columns, const Runs& runs, const ColumnWeights& foreground) {
+    std::array<Span,ColumnCount> spans{};
+    int count = 0;
+    for (int x = 0; x < ColumnCount;) {
+        if (columns[x].coverage < .30f) { ++x; continue; }
+        Span span{x,x,columns[x].coverage};
+        while (++x < ColumnCount && runs[x] == runs[span.first] && columns[x].coverage >= .30f) {
+            span.last = x;
+            span.weight += columns[x].coverage;
+        }
+        if (span.last > span.first) spans[count++] = span;
+    }
+    Surface fallback;
+    fallback.support.fill(true);
+    if (!count) return fallback;
+
+    // Matching flanks support the gap between them, up to twice the narrower
+    // flank's own evidence. The gap itself never supplies a colour.
+    std::array<float,ColumnCount> scores{};
+    std::array<int,ColumnCount> previous{};
+    int best = 0;
+    for (int i = 0; i < count; ++i) {
+        previous[i] = -1;
+        for (int j = 0; j < i; ++j) {
+            const float gap = static_cast<float>(spans[i].first-spans[j].last-1);
+            const float bridge = std::min(gap,2.f*std::min(spans[j].weight,spans[i].weight));
+            if (scores[j]+bridge > scores[i] && CanJoin(columns,spans[j],spans[i])) {
+                scores[i] = scores[j]+bridge;
+                previous[i] = j;
+            }
+        }
+        scores[i] += spans[i].weight;
+        for (int x = spans[i].first; x <= spans[i].last; ++x)
+            scores[i] += .75f/ColumnCount*foreground[x]*columns[x].coverage;
+        if (scores[i] > scores[best]) best = i;
+    }
+
+    if (scores[best] < ColumnCount*.40f) return fallback;
+    Mask mask{};
+    int changing = 0, comparable = 0;
+    constexpr int stride = 6;
+    for (int i = best; i >= 0; i = previous[i]) {
+        const auto span = spans[i];
+        for (int x = span.first; x <= span.last; ++x) {
+            mask[x] = true;
+            if (x < span.first+stride) continue;
+            ++comparable;
+            const auto a = columns[x-stride].color, m = columns[x-stride/2].color, b = columns[x].color;
+            const float delta = std::sqrt(ColorDistanceSquared(a,b));
+            if (delta <= .0014f || ColorDistanceSquared(m,MixOklab(a,b,.5f)) > .27f*delta*delta+.0008f*.0008f) continue;
+            ++changing;
+        }
+    }
+    // Require progression within observed spans and across a substantial share
+    // of the available width. A few feathered boundaries cannot create a ramp.
+    if (changing < ColumnCount/8 || 3*changing < comparable) return {mask,false};
+    float spread = 0.f;
+    for (int i = 0; i < ColumnCount; ++i) {
+        if (!mask[i]) continue;
+        for (int j = 0; j < i; ++j)
+            if (mask[j]) spread = std::max(spread,ColorDistanceSquared(columns[i].color,columns[j].color));
+    }
+    return {mask,spread >= .012f*.012f};
+}
+
+Oklab Reconstruct(const Columns& columns, const Runs& runs, const Mask& support, float x) {
+    int left = std::min(ColumnCount-1,static_cast<int>(std::floor(x)));
+    int right = std::max(0,static_cast<int>(std::ceil(x)));
+    while (left >= 0 && !support[left]) --left;
+    while (right < ColumnCount && !support[right]) ++right;
+    if (left < 0) left = right;
+    if (right == ColumnCount) right = left;
+    const auto anchor = [&](int i) {
+        ColorCluster local;
+        for (int j = std::max(0,i-1); j <= std::min(ColumnCount-1,i+1); ++j)
+            if (support[j] && runs[j] == runs[i]) local.Add(columns[j].color,columns[j].coverage*(i==j ? 2.f : 1.f));
+        return local.Mean();
+    };
+    if (left == right) return anchor(left);
+    return MixOklab(anchor(left),anchor(right),(x-left)/(right-left));
+}
+
+using EdgeWitnesses = std::array<bool,SampleWidth>;
+constexpr int MinEdgePairs = (SampleWidth/32)*(SampleWidth/32);
+constexpr float EdgeColorToleranceSquared = .012f*.012f;
+
+struct BandColor {
+    std::span<const std::uint32_t> band;
+    std::uint32_t pixel;
+    Oklab color = ToOklab(pixel);
+
+    bool Matches(std::uint32_t sample) const {
+        return (sample & 0xffffffu) == (pixel & 0xffffffu) ||
+               ColorDistanceSquared(ToOklab(sample),color) <= EdgeColorToleranceSquared;
+    }
+
+    std::uint32_t PixelAt(int x, int depth) const { return band[(DepthRows-1-depth)*SampleWidth+x]; }
+    bool MatchesAt(int x, int depth) const { return Matches(PixelAt(x,depth)); }
+
+    bool ExtendsIntoPage(int x) const {
+        // Check near, middle and deep rows. A second row in each range lets a
+        // text stroke cross an otherwise exposed strip of background.
+        return (MatchesAt(x,1) || MatchesAt(x,3)) && (MatchesAt(x,6) || MatchesAt(x,12)) &&
+               (MatchesAt(x,20) || MatchesAt(x,30));
+    }
+};
+
+int DistantPairs(const EdgeWitnesses& left, const EdgeWitnesses& right) {
+    constexpr int separation = SampleWidth/2;
+    int eligible = 0, pairs = 0;
+    for (int x = separation; x < SampleWidth; ++x) {
+        eligible += left[x-separation];
+        if (right[x]) pairs += eligible;
+    }
+    return pairs;
+}
+
+int ExclusivePairs(EdgeWitnesses witnesses, const EdgeWitnesses& other) {
+    for (int x = 0; x < SampleWidth; ++x) witnesses[x] = witnesses[x] && !other[x];
+    return DistantPairs(witnesses,witnesses);
+}
+
+// The edge nominates colours. A colour gets independent support when it also
+// extends into the page at horizontally distant positions in the same capture.
+std::optional<Oklab> SharedEdgeColor(std::span<const std::uint32_t> band,
+                                     std::span<const std::uint32_t> edge, const std::optional<SeamColors>& seam) {
+    struct Tap {
+        Oklab color;
+        bool backed;
+    };
+    std::array<Tap,SampleWidth> taps;
+    for (int x = 0; x < SampleWidth; ++x) {
+        const BandColor sample{band,edge[x]};
+        taps[x] = {sample.color,sample.ExtendsIntoPage(x)};
+    }
+
+    // A smooth model has its own witnesses. Matching the two ends of a curved
+    // gradient is insufficient to replace the equally well-supported curve.
+    EdgeWitnesses gradientWitnesses{};
+    if (seam) {
+        for (int x = 0; x < SampleWidth; ++x) {
+            const auto predicted = SurfaceAt(*seam,(x+.5f)/SampleWidth);
+            gradientWitnesses[x] = taps[x].backed &&
+                                   ColorDistanceSquared(taps[x].color,predicted) <= .020f*.020f;
+        }
+    }
+    std::array<bool,SampleWidth> tried{};
+    std::optional<Oklab> best;
+    float bestScore = 0.f;
+    for (int i = 0; i < SampleWidth; ++i) {
+        if (!taps[i].backed || tried[i]) continue;
+        const auto seed = taps[i].color;
+        EdgeWitnesses witnesses{};
+        ColorCluster edgeColor;
+        int contact = 0;
+        for (int x = 0; x < SampleWidth; ++x) {
+            const float difference = ColorDistanceSquared(taps[x].color,seed);
+            if (difference <= .003f*.003f) tried[x] = true;
+            if (difference > EdgeColorToleranceSquared) continue;
+            ++contact;
+            if (!taps[x].backed) continue;
+            witnesses[x] = true;
+            edgeColor.Add(taps[x].color,1.f);
+        }
+
+        // Count corroborating pairs, not the area of a single flat patch.
+        // One or two isolated strokes at the opposite edge carry little weight.
+        const int pairs = DistantPairs(witnesses,witnesses);
+        if (contact < SampleWidth/8 || pairs < MinEdgePairs) continue;
+        // Evidence consistent with both models says nothing about which to use.
+        // The replacement must win at distant taps where the models disagree.
+        if (seam && ExclusivePairs(witnesses,gradientWitnesses) <= ExclusivePairs(gradientWitnesses,witnesses)) continue;
+        // Each gap contributes its width, supported by matching taps on both
+        // sides. This distinguishes the surrounding page from one wide card.
+        int left = 0;
+        float spanSupport = static_cast<float>(pairs);
+        for (const bool present : witnesses) {
+            if (present) ++left;
+            else spanSupport += left*(edgeColor.weight-left);
+        }
+        const float score = spanSupport*contact;
+        if (score > bestScore) {
+            best = edgeColor.Mean();
+            bestScore = score;
+        }
+    }
+    return best;
+}
+
+void DiscardNarrowRuns(EdgeWitnesses& witnesses) {
+    auto end = witnesses.begin();
+    while (end != witnesses.end()) {
+        const auto first = std::find(end,witnesses.end(),true);
+        end = std::find(first,witnesses.end(),false);
+        if (end-first < Taps) std::fill(first,end,false);
+    }
+}
+
+Oklab FallbackColor(std::span<const std::uint32_t> band, std::span<const std::uint32_t> edge) {
+    const auto repeated = RepeatedColor(band);
+    // Every continuous strip wider than half the taskbar contains its midpoint.
+    const int middle = SampleWidth/2;
+    const BandColor candidate{band,edge[middle]};
+    if (ColorDistanceSquared(candidate.color,repeated) <= EdgeColorToleranceSquared) return repeated;
+    const auto touchesBar = [&](int x) { return candidate.Matches(edge[x]) && candidate.MatchesAt(x,0); };
+    int first = middle, end = middle;
+    while (first > 0 && touchesBar(first-1)) --first;
+    while (end < SampleWidth && touchesBar(end)) ++end;
+    if (end-first <= SampleWidth/2) return repeated;
+
+    // One patch must reach the bar. The other may be visible only above a
+    // shallow obstruction. Require a full sampling column at three depths.
+    constexpr int upperRow = 12;
+    EdgeWitnesses exposed{}, aboveCover{};
+    for (int x = 0; x < SampleWidth; ++x) {
+        if (!candidate.MatchesAt(x,upperRow) || !candidate.MatchesAt(x,20) || !candidate.MatchesAt(x,30)) continue;
+        exposed[x] = x >= first && x < end && (candidate.MatchesAt(x,1) || candidate.MatchesAt(x,3));
+        aboveCover[x] = !candidate.Matches(edge[x]);
+    }
+    DiscardNarrowRuns(exposed);
+    DiscardNarrowRuns(aboveCover);
+    if (DistantPairs(exposed,aboveCover) + DistantPairs(aboveCover,exposed) < MinEdgePairs) return repeated;
+
+    // Keep the normal edge samples wherever visible. For an obscured margin,
+    // use the first verified upper row, with the same weight as an exposed tap.
+    ColorCluster background;
+    for (int x = 0; x < SampleWidth; ++x) {
+        if (candidate.Matches(edge[x]) && candidate.ExtendsIntoPage(x)) background.Add(ToOklab(edge[x]),1.f);
+        else if (aboveCover[x]) background.Add(ToOklab(candidate.PixelAt(x,upperRow)),1.f);
+    }
+    return background.Mean();
+}
+
+PageColors ReadTaskbarColors(std::span<const std::uint32_t> capture, const ColumnWeights& foreground) {
+    const auto pixels = capture.first(SampleWidth*DepthRows);
+    Columns columns;
+    for (int x = 0; x < ColumnCount; ++x) columns[x] = ReadColumn(pixels,x);
+    CorrectShadows(columns);
+    const auto runs = ContinuousRuns(columns);
+    PageColors page;
+    const auto surface = FindSurface(columns,runs,foreground);
+    if (surface.gradient) {
+        auto& seam = page.seam.emplace();
+        for (std::size_t i = 0; i < seam.size(); ++i)
+            seam[i] = Reconstruct(columns,runs,surface.support,(static_cast<float>(i)+.5f)*ColumnCount/seam.size()-.5f);
+        for (std::size_t i = 0; i < page.background.size(); ++i)
+            page.background[i] = SurfaceAt(seam,(static_cast<float>(i)+.5f)/page.background.size());
+    }
+    const auto edge = capture.last(SampleWidth);
+    auto shared = SharedEdgeColor(pixels,edge,page.seam);
+    const auto nextRow = pixels.last(SampleWidth);
+    if (!shared && !std::ranges::equal(edge,nextRow)) shared = SharedEdgeColor(pixels,nextRow,page.seam);
+    if (shared) {
+        page.seam.reset();
+        page.background.fill(*shared);
+    } else if (!page.seam) {
+        const auto dominant = DominantColor(columns,foreground,surface.support);
+        page.background.fill(dominant ? *dominant : FallbackColor(pixels,edge));
     }
     return page;
 }
 
-// Confirm isolated jumps on the next capture. Broad changes follow the page immediately.
-SeamColors ConfirmLocalChanges(SeamColors candidate, const SeamColors& current, const SeamColors* previous) {
-    constexpr float jump = .06f * .06f;
-    unsigned changed = 0;
-    for (std::size_t i = 0; i < candidate.size(); ++i)
-        changed += ColorDistanceSquared(candidate[i], current[i]) > jump;
-    if (changed <= 3) {
-        for (std::size_t i = 0; i < candidate.size(); ++i) {
-            if (ColorDistanceSquared(candidate[i], current[i]) > jump &&
-                (!previous || ColorDistanceSquared(candidate[i], (*previous)[i]) > jump))
-                candidate[i] = current[i];
-        }
+RECT SamplingBand(const SceneLayout& layout, int innerInset, int outerInset) {
+    const auto dpi = static_cast<int>(layout.dpi);
+    const auto bottom = std::max(layout.monitorTop+1,layout.screenY-MulDiv(innerInset,dpi,96));
+    const auto top = std::clamp(layout.screenY-MulDiv(outerInset,dpi,96),layout.monitorTop,bottom-1);
+    return {layout.screenX,top,layout.screenX+layout.pixelWidth,bottom};
+}
+
+bool CaptureBand(Bitmap& image, HDC screen, RECT area, LONG edgeY) {
+    if (!image.Resize(screen,SampleWidth,DepthRows+1)) return false;
+    SetStretchBltMode(image.Dc(),COLORONCOLOR);
+    return StretchBlt(image.Dc(),0,0,SampleWidth,DepthRows,screen,
+                      area.left,area.top,area.right-area.left,area.bottom-area.top,SRCCOPY) &&
+           StretchBlt(image.Dc(),0,DepthRows,SampleWidth,1,screen,
+                      area.left,edgeY,area.right-area.left,1,SRCCOPY);
+}
+
+ColumnWeights ForegroundCoverage(HWND foreground, RECT area) {
+    ColumnWeights coverage{};
+    RECT window{};
+    RECT visible{};
+    if (!foreground || (FAILED(DwmGetWindowAttribute(foreground,DWMWA_EXTENDED_FRAME_BOUNDS,&window,sizeof(window))) &&
+                        !GetWindowRect(foreground,&window))) return coverage;
+    const LONG width = area.right-area.left;
+    if (!IntersectRect(&visible,&area,&window) || (visible.right-visible.left)*3 < width) return coverage;
+    const float heightShare = static_cast<float>(visible.bottom-visible.top)/(area.bottom-area.top);
+    for (int i = 0; i < ColumnCount; ++i) {
+        const LONG left = area.left+width*i/ColumnCount, right = area.left+width*(i+1)/ColumnCount;
+        const LONG overlap = std::max(0L,std::min(right,visible.right)-std::max(left,visible.left));
+        coverage[i] = heightShare*overlap/std::max(1L,right-left);
     }
-    return candidate;
-}
-
-bool IsDesktop(HWND window, std::wstring_view type) {
-    return !window || window == GetShellWindow() || window == GetDesktopWindow() ||
-           type == L"Progman" || type == L"WorkerW";
-}
-
-bool ShellPopupUnderPointer(const SceneLayout& layout, HWND foreground, HWND taskbar) {
-    POINT cursor{};
-    if (!GetCursorPos(&cursor) || cursor.x < layout.screenX || cursor.x >= layout.screenX + layout.pixelWidth ||
-        cursor.y < layout.screenY - 4*layout.pixelHeight) return false;
-    auto window = GetAncestor(WindowFromPoint(cursor), GA_ROOT);
-    if (window == taskbar && cursor.y >= layout.screenY) {
-        window = GetAncestor(WindowFromPoint({cursor.x,layout.screenY-layout.pixelHeight}),GA_ROOT);
-    }
-    if (!window || !taskbar || window == foreground || window == taskbar) return false;
-    wchar_t type[40]{};
-    GetClassNameW(window,type,ARRAYSIZE(type));
-    if (IsDesktop(window,type)) return false;
-    DWORD owner{}, shell{};
-    GetWindowThreadProcessId(window, &owner);
-    GetWindowThreadProcessId(taskbar, &shell);
-    return owner && owner == shell && (GetWindowLongPtrW(window,GWL_STYLE) & WS_POPUP);
-}
-
-bool AuxiliarySurface(LONG_PTR style, LONG_PTR extended, HWND owner, bool foreground) {
-    return !foreground && !(extended & WS_EX_APPWINDOW) && (extended & WS_EX_NOACTIVATE) &&
-           ((extended & WS_EX_TOOLWINDOW) || (owner && (style & WS_POPUP)));
-}
-
-struct VisibleSurface {
-    HWND window;
-    RECT bounds;
-};
-
-BOOL CALLBACK CollectSurface(HWND window, LPARAM parameter) {
-    if (!IsWindowVisible(window) || IsIconic(window)) return TRUE;
-    DWORD cloaked{};
-    if (SUCCEEDED(DwmGetWindowAttribute(window,DWMWA_CLOAKED,&cloaked,sizeof(cloaked))) && cloaked) return TRUE;
-    RECT bounds{};
-    if (FAILED(DwmGetWindowAttribute(window,DWMWA_EXTENDED_FRAME_BOUNDS,&bounds,sizeof(bounds))) &&
-        !GetWindowRect(window,&bounds)) return TRUE;
-    if (bounds.right > bounds.left && bounds.bottom > bounds.top) {
-        const bool auxiliary = AuxiliarySurface(GetWindowLongPtrW(window,GWL_STYLE),
-            GetWindowLongPtrW(window,GWL_EXSTYLE),GetWindow(window,GW_OWNER),window == GetForegroundWindow());
-        if (!auxiliary)
-            reinterpret_cast<std::vector<VisibleSurface>*>(parameter)->push_back({window,bounds});
-    }
-    return TRUE;
-}
-
-struct SeamCapture {
-    SeamSources sources{};
-    std::array<LONG, SeamColors{}.size()> top{}, edgeTop{};
-};
-
-SeamCapture CaptureRegions(RECT context, RECT seam, std::span<const VisibleSurface> windows) {
-    SeamCapture result;
-    constexpr int count = static_cast<int>(SeamColors{}.size());
-    for (int i = 0; i < count; ++i) {
-        const LONG left = seam.left + (seam.right-seam.left)*i/count;
-        const LONG right = seam.left + (seam.right-seam.left)*(i+1)/count;
-        const POINT anchor{left+(right-left)/2,seam.bottom-1};
-        const auto source = std::find_if(windows.begin(),windows.end(),[&](const VisibleSurface& surface) {
-            return PtInRect(&surface.bounds,anchor) != FALSE;
-        });
-        LONG top = context.top;
-        if (source != windows.end()) {
-            result.sources[i] = source->window;
-            top = std::max(top,source->bounds.top);
-        }
-        // Stop below occluding windows when gathering context above the edge.
-        for (auto above = windows.begin(); above != source; ++above) {
-            const auto& box = above->bounds;
-            if (box.left < right && box.right > left && box.top < seam.bottom && box.bottom > top) {
-                top = std::min(seam.bottom-1,box.bottom);
-            }
-        }
-        result.top[i] = std::min(top,seam.bottom-1);
-        result.edgeTop[i] = std::max(seam.top,result.top[i]);
-    }
-    return result;
-}
-
-bool CaptureAdjoining(Bitmap& contextBitmap, Bitmap& edgeBitmap, HDC screen, RECT seam,
-                      const SeamCapture& regions) {
-    if (!contextBitmap.Resize(screen,SampleWidth,SampleHeight) ||
-        !edgeBitmap.Resize(screen,SeamWidth,SeamHeight)) return false;
-    SetStretchBltMode(contextBitmap.Dc(),HALFTONE);
-    SetStretchBltMode(edgeBitmap.Dc(),HALFTONE);
-    SetBrushOrgEx(contextBitmap.Dc(),0,0,nullptr);
-    SetBrushOrgEx(edgeBitmap.Dc(),0,0,nullptr);
-    std::fill(contextBitmap.Pixels().begin(),contextBitmap.Pixels().end(),0u);
-    std::fill(edgeBitmap.Pixels().begin(),edgeBitmap.Pixels().end(),0u);
-    constexpr int count = static_cast<int>(SeamColors{}.size());
-    for (int first = 0; first < count;) {
-        int last = first+1;
-        while (last < count && regions.sources[last] == regions.sources[first] &&
-               regions.top[last] == regions.top[first] && regions.edgeTop[last] == regions.edgeTop[first]) ++last;
-        const LONG left = seam.left+(seam.right-seam.left)*first/count;
-        const LONG right = seam.left+(seam.right-seam.left)*last/count;
-        const int x = first*SampleWidth/count, endX = last*SampleWidth/count;
-        const int edgeX = first*SeamWidth/count, edgeEndX = last*SeamWidth/count;
-        const LONG contextBottom = std::max(regions.top[first]+1,regions.edgeTop[first]);
-        if (!StretchBlt(contextBitmap.Dc(),x,0,endX-x,SampleHeight,screen,left,regions.top[first],
-                        right-left,contextBottom-regions.top[first],SRCCOPY) ||
-            !StretchBlt(edgeBitmap.Dc(),edgeX,0,edgeEndX-edgeX,SeamHeight,screen,left,regions.edgeTop[first],
-                        right-left,seam.bottom-regions.edgeTop[first],SRCCOPY)) return false;
-        first = last;
-    }
-    return true;
+    return coverage;
 }
 
 }
@@ -292,60 +544,39 @@ std::optional<PageColors> PagePaletteSampler::Update(const SceneLayout& layout) 
     const auto foreground = GetForegroundWindow();
     if (foreground != foreground_) {
         foreground_ = foreground;
-        // Let the foreground animation settle without bringing a scheduled capture forward.
-        nextSample_ = std::max(nextSample_, now + 300);
+        nextSample_ = now + 300;
     }
-    if (now < nextSample_ || now < holdUntil_ || now < desktopSampleAfterMs) return std::nullopt;
+    if (now < nextSample_ || now < desktopSampleAfterMs) return std::nullopt;
     nextSample_ = now + 550;
-    const auto taskbar = reinterpret_cast<HWND>(layout.taskbarWindow);
-    if (ShellPopupUnderPointer(layout, foreground, taskbar)) {
-        holdUntil_ = now + 500;
-        return std::nullopt;
-    }
-    std::vector<VisibleSurface> windows;
-    if (!EnumWindows(CollectSurface,reinterpret_cast<LPARAM>(&windows))) return std::nullopt;
-    const LONG bottom = layout.screenY-std::max(1,MulDiv(2,static_cast<int>(layout.dpi),96));
-    const RECT seam{layout.screenX,std::max<LONG>(layout.monitorTop,bottom-MulDiv(18,static_cast<int>(layout.dpi),96)),
-            layout.screenX+layout.pixelWidth,bottom};
-    const RECT box{seam.left,std::max<LONG>(layout.monitorTop,bottom-
-            std::max(8L*layout.pixelHeight,(bottom-layout.monitorTop)/2)),seam.right,seam.top};
-    const auto regions = CaptureRegions(box,seam,windows);
-    const auto screen = GetDC(nullptr);
-    if (!screen) return std::nullopt;
-    const bool captured = CaptureAdjoining(sample_,seamSample_,screen,seam,regions);
-    if (captured) GdiFlush();
-    ReleaseDC(nullptr, screen);
-    if (!captured || foreground != GetForegroundWindow()) return std::nullopt;
 
-    const auto pixels = sample_.Pixels();
-    const bool sameSources = regions.sources == lastSources_;
-    const bool samePage = measured_ && sameSources && std::ranges::equal(lastPixels_, pixels);
-    const auto seamPixels = seamSample_.Pixels();
-    const bool sameSeam = measured_ && std::ranges::equal(lastSeamPixels_, seamPixels);
-    const bool unchanged = samePage && sameSeam;
-    const auto previous = measured_;
-    if (!unchanged) {
-        measured_ = ReadTaskbarColors(pixels, seamPixels, regions.sources);
-        if (!samePage) lastPixels_.assign(pixels.begin(), pixels.end());
-        if (!sameSeam) lastSeamPixels_.assign(seamPixels.begin(), seamPixels.end());
-        lastSources_ = regions.sources;
-    }
-    auto colors = *measured_;
-    if (accepted_) {
-        colors.seam = ConfirmLocalChanges(*colors.seam, *accepted_->seam,
-            sameSources && previous ? &*previous->seam : nullptr);
-        bool similar = true;
-        for (std::size_t i = 0; i < colors.seam->size(); ++i)
-            similar &= ColorDistanceSquared((*colors.seam)[i], (*accepted_->seam)[i]) <= .005f*.005f;
-        if (similar) {
-            if (unchanged) nextSample_ = now + 1'100;
-            return std::nullopt;
+    const auto area = SamplingBand(layout,1,97);
+    std::optional<PageColors> page;
+    if (const auto screen = GetDC(nullptr)) {
+        const bool captured = CaptureBand(sample_,screen,area,std::max<LONG>(layout.monitorTop,layout.screenY-1));
+        if (captured) GdiFlush();
+        ReleaseDC(nullptr,screen);
+        if (foreground != GetForegroundWindow()) return std::nullopt;
+        if (captured) {
+            const auto pixels = sample_.Pixels();
+            const auto coverage = ForegroundCoverage(foreground,area);
+            if (std::ranges::equal(lastCapture_,pixels) && lastCoverage_ == coverage && accepted_) {
+                nextSample_ = now + 1'100;
+                return std::nullopt;
+            }
+            lastCapture_.assign(pixels.begin(),pixels.end());
+            lastCoverage_ = coverage;
+            page = ReadTaskbarColors(pixels,coverage);
         }
     }
-    for (std::size_t i = 0; i < colors.background.size(); ++i)
-        colors.background[i] = SurfaceAt(*colors.seam, (i + .5f)/colors.background.size());
-    accepted_ = colors;
-    return accepted_;
+    if (!page) {
+        lastCapture_.clear();
+        page = NeutralTaskbarPalette(layout.light);
+    }
+
+    // Only suppress redundant paints. Every new target comes from the current capture.
+    if (accepted_ == page) return std::nullopt;
+    accepted_ = page;
+    return page;
 }
 
 }

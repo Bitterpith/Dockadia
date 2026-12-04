@@ -1,0 +1,11 @@
+#pragma once
+
+#include "rendering/scene.hpp"
+
+#include <memory>
+
+namespace dockadia {
+
+std::unique_ptr<Scene> MakeDefaultBackground();
+
+}
