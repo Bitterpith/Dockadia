@@ -201,6 +201,7 @@ bool TaskbarBackground::Connect(HWND taskbar, HWND owner, TaskbarEdge edge) {
     auto endpoint = static_cast<HWND>(GetPropW(taskbar, BackgroundEndpoint));
     const bool needsCurrentComponent = !endpoint;
     bool legacy = false;
+    if (!endpoint) endpoint = static_cast<HWND>(GetPropW(taskbar, PreviousEdgeEndpoint));
     if (!endpoint && edge == TaskbarEdge::Bottom) {
         endpoint = static_cast<HWND>(GetPropW(taskbar, HorizontalBackgroundEndpoint));
         if (!endpoint) {

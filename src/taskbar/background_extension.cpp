@@ -20,6 +20,7 @@
 #include <winrt/Windows.UI.Xaml.Shapes.h>
 #include "scene_visuals.hpp"
 #include "taskbar_icons.hpp"
+#include "tray_foreground.hpp"
 #include <numbers>
 
 #include <array>
@@ -38,6 +39,9 @@ using xaml::Media::Brush;
 using xaml::Media::ImageBrush;
 
 HINSTANCE module{};
+constexpr UINT_PTR TrayTimer = 8092;
+constexpr UINT TrayFrameMs = 33;
+constexpr UINT TrayIdleMs = 400;
 constexpr UINT_PTR IconWatchdog = 8091;
 
 struct VisualElementStrings {
@@ -227,6 +231,9 @@ private:
     }
 
     void RestoreBackground() noexcept {
+        KillTimer(control_, TrayTimer);
+        trayInterval_ = 0;
+        trayForeground_.Reset();
         ReleaseIcon();
         StopWatchingOwner();
         try { scene_.Clear(); } catch (...) {}
@@ -268,8 +275,25 @@ private:
         activeBitmap_ = std::move(bitmap);
         activePixels_ = pixels;
         activeImage_ = std::move(brush);
+        TrayPixelsChanged();
         HideBorders();
         return true;
+    }
+
+    void SetTrayInterval(UINT interval) {
+        if (interval != trayInterval_ && SetTimer(control_, TrayTimer, interval, nullptr))
+            trayInterval_ = interval;
+    }
+
+    void TrayPixelsChanged() {
+        trayPixelsChanged_ = true;
+        if (!trayForeground_.HighContrast()) {
+            // Allow the last foreground transition to finish after the pixels settle.
+            trayActiveUntil_ = GetTickCount64() + 750;
+            SetTrayInterval(TrayFrameMs);
+        } else {
+            SetTrayInterval(TrayIdleMs);
+        }
     }
 
     void HideBorders() {
@@ -277,6 +301,9 @@ private:
     }
 
     void SurfaceLost() {
+        KillTimer(control_, TrayTimer);
+        trayInterval_ = 0;
+        trayForeground_.Reset();
         ReleaseIcon();
         scene_.Clear();
         if (surface_ && owner_)
@@ -287,7 +314,10 @@ private:
         if (owner != owner_ || !surface_ || surface_.Info().id != id) return;
         dockadia::SceneFrame frame{};
         const auto dirty = surface_.Read(activePixels_, frame);
-        if (dirty & dockadia::SurfacePixels) activeBitmap_.Invalidate();
+        if (dirty & dockadia::SurfacePixels) {
+            activeBitmap_.Invalidate();
+            TrayPixelsChanged();
+        }
         if (dirty & dockadia::SurfaceSprites) {
             const auto result = scene_.Present(frame, surface_.Info().edge);
             if (result == dockadia::BackgroundReply::Applied) DrawIcon(frame.icon);
@@ -462,6 +492,15 @@ private:
                 self->scene_.Clear();
                 return TRUE;
             }
+            if (message == WM_TIMER && wparam == TrayTimer && self->surface_ && self->owner_) {
+                const auto& info = self->surface_.Info();
+                self->trayForeground_.Update(self->shapes_[0].element, self->activePixels_,
+                    info.width, info.height, self->trayPixelsChanged_);
+                self->trayPixelsChanged_ = false;
+                if (self->trayForeground_.HighContrast() || GetTickCount64() >= self->trayActiveUntil_)
+                    self->SetTrayInterval(TrayIdleMs);
+                return 0;
+            }
             if (message == WM_TIMER && wparam == IconWatchdog) {
                 self->IconStatus();
                 return 0;
@@ -520,6 +559,10 @@ private:
     }
 
     std::array<BackgroundShape, 3> shapes_; // fill, page-side stroke, screen-side stroke
+    dockadia::TrayForeground trayForeground_;
+    bool trayPixelsChanged_{};
+    UINT trayInterval_{};
+    ULONGLONG trayActiveUntil_{};
     dockadia::TaskbarMetrics metrics_;
     ULONGLONG nextMetrics_{};
     dockadia::TaskbarEdge metricsEdge_{};
