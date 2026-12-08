@@ -11,6 +11,7 @@ namespace {
 // Sample the visible page in physical screen coordinates. Each depth step is
 // about 3 DIPs. Keep separate taps so a resize does not blend text into the page.
 constexpr int ColumnCount = PageSampleColumns, Taps = 5, DepthRows = 32;
+constexpr float DepthDecay = .86f;
 constexpr int SampleWidth = ColumnCount*Taps;
 
 struct ColorCluster {
@@ -59,7 +60,7 @@ ColumnColor ReadColumn(std::span<const std::uint32_t> pixels, int x) {
         rows[d] = ReadRow(pixels.data()+(DepthRows-1-d)*SampleWidth+x*Taps);
         votes[d] = depthWeight*rows[d].coverage;
         available += depthWeight;
-        depthWeight *= .86f;
+        depthWeight *= DepthDecay;
     }
 
     // A surface needs some depth to outvote a thin rule or scrollbar. Beyond
@@ -145,51 +146,65 @@ void CorrectShadows(Columns& columns) {
     }
 }
 
-Oklab RepeatedColor(std::span<const std::uint32_t> pixels) {
-    // When no colour occupies much of the adjoining width, a gutter can be
-    // thinner than one column. Count its individual taps at several heights.
-    const auto bin = [](std::uint32_t p) {
-        return ((p>>12)&0xf00u) | ((p>>8)&0xf0u) | ((p>>4)&0x0fu);
-    };
-    std::array<float,4096> votes{};
-    float depth = 1.f;
-    for (int d = 0; d < DepthRows; ++d) {
-        for (auto p : pixels.subspan((DepthRows-1-d)*SampleWidth,SampleWidth)) votes[bin(p)] += depth;
-        depth *= .97f;
-    }
-    const auto winner = static_cast<unsigned>(std::ranges::max_element(votes)-votes.begin());
-    ColorCluster group;
-    for (auto p : pixels)
-        if (bin(p) == winner) group.Add(ToOklab(p),1.f);
-    return group.Mean();
+struct EdgeObservation {
+    Oklab color{};
+    float support{};
+};
+
+float ColorAffinity(Oklab a, Oklab b) {
+    constexpr float tolerance = .042f;
+    return 1.f/(1.f+ColorDistanceSquared(a,b)/(tolerance*tolerance));
 }
 
-std::optional<Oklab> DominantColor(const Columns& columns, const ColumnWeights& foreground, const Mask& support) {
-    Oklab best{};
-    float bestScore = 0.f, bestWeight = 0.f;
-    for (int i = 0; i < ColumnCount; ++i) {
-        if (!support[i]) continue;
-        const auto& seed = columns[i];
-        float weight = 0.f, focused = 0.f, deviation = 0.f;
-        for (int x = 0; x < ColumnCount; ++x) {
-            const auto& column = columns[x];
-            if (!support[x]) continue;
-            const float distance = std::sqrt(ColorDistanceSquared(column.color,seed.color));
-            if (distance > .042f) continue;
-            weight += column.coverage;
-            deviation += distance*column.coverage;
-            focused += column.coverage*foreground[x];
+EdgeObservation ObserveEdge(std::span<const std::uint32_t> band, int x) {
+    std::array<Oklab,DepthRows> profile;
+    for (int d = 0; d < DepthRows; ++d)
+        profile[d] = ToOklab(band[(DepthRows-1-d)*SampleWidth+x]);
+
+    // Nominate a colour close to the bar. Nearby samples let a fine border
+    // or a glyph interrupt the very first row without defining the surface.
+    EdgeObservation best;
+    for (int depth : {0,1,3}) {
+        const auto color = profile[depth];
+        float nearSupport = 0.f, farSupport = 0.f;
+        for (int d = 0; d < DepthRows/2; ++d) {
+            nearSupport += ColorAffinity(color,profile[d]);
+            farSupport += ColorAffinity(color,profile[d+DepthRows/2]);
         }
-        // Geometry may settle a close vote within one column.
-        const float score = weight + .75f*focused/weight - deviation;
+        // The harmonic mean gives partial credit for a textured or partly
+        // covered surface, but a solid patch in just one half is weak evidence.
+        const float support = 2.f*nearSupport*farSupport/(nearSupport+farSupport);
+        if (support > best.support) best = {color,support};
+    }
+    return best;
+}
+
+Oklab AdjacentSurfaceColor(std::span<const std::uint32_t> band) {
+    std::array<EdgeObservation,SampleWidth> taps;
+    for (int x = 0; x < SampleWidth; ++x) taps[x] = ObserveEdge(band,x);
+
+    float bestScore = -1.f;
+    ColorCluster best;
+    for (const auto& seed : taps) {
+        ColorCluster cluster;
+        float firstMoment = 0.f, separation = 0.f;
+        for (int x = 0; x < SampleWidth; ++x) {
+            const auto& tap = taps[x];
+            const float affinity = ColorAffinity(seed.color,tap.color);
+            const float weight = affinity*affinity*tap.support;
+            // Sum the distance to each earlier matching tap in one pass.
+            separation += weight*(x*cluster.weight-firstMoment);
+            firstMoment += x*weight;
+            cluster.Add(tap.color,weight);
+        }
+        // Total evidence times its mean pairwise distance (up to a constant).
+        const float score = separation/cluster.weight;
         if (score > bestScore) {
-            best = seed.color;
-            bestWeight = weight;
             bestScore = score;
+            best = cluster;
         }
     }
-    if (bestWeight < std::ranges::count(support,true)*.37f) return std::nullopt;
-    return best;
+    return best.Mean();
 }
 
 using Runs = std::array<int,ColumnCount>;
@@ -440,17 +455,77 @@ void DiscardNarrowRuns(EdgeWitnesses& witnesses) {
     }
 }
 
+PageColors GradientPage(const SeamColors& seam) {
+    PageColors page;
+    page.seam = seam;
+    for (std::size_t i = 0; i < page.background.size(); ++i)
+        page.background[i] = SurfaceAt(seam,(static_cast<float>(i)+.5f)/page.background.size());
+    return page;
+}
+
+// A shallow toolbar need not reach the deep probes. Fit its edge across the
+// entire bar, then verify the fit against two separate rows inside the page.
+std::optional<PageColors> ShallowEdgeSurface(std::span<const std::uint32_t> band,
+                                            std::span<const std::uint32_t> edge,
+                                            const std::optional<SeamColors>& existing) {
+    std::array<Oklab,SampleWidth> colors;
+    std::transform(edge.begin(),edge.end(),colors.begin(),ToOklab);
+    SeamColors anchors;
+    constexpr int width = SampleWidth/static_cast<int>(SeamColors{}.size());
+    static_assert(width*SeamColors{}.size() == SampleWidth);
+    for (std::size_t i = 0; i < anchors.size(); ++i) {
+        const auto region = std::span(colors).subspan(i*width,width);
+        float bestScore = -1.f;
+        for (const auto sample : region) {
+            float score = 0.f;
+            for (const auto color : region) score += ColorAffinity(sample,color);
+            if (score > bestScore) {
+                bestScore = score;
+                anchors[i] = sample;
+            }
+        }
+    }
+
+    ColorCluster verified;
+    int agreesWithExisting = 0;
+    for (int col = 0; col < ColumnCount; ++col) {
+        const float before = verified.weight;
+        for (int x = col*Taps; x < (col+1)*Taps; ++x) {
+            const auto expected = SurfaceAt(anchors,(x+.5f)/SampleWidth);
+            if (ColorDistanceSquared(colors[x],expected) > EdgeColorToleranceSquared) continue;
+            const BandColor tap{band,edge[x]};
+            if (!tap.MatchesAt(x,0) || !tap.MatchesAt(x,1)) continue;
+            verified.Add(colors[x],1.f);
+            if (existing && ColorDistanceSquared(colors[x],SurfaceAt(*existing,(x+.5f)/SampleWidth)) <= EdgeColorToleranceSquared)
+                ++agreesWithExisting;
+        }
+        if (verified.weight == before) return std::nullopt;
+    }
+    if (verified.weight <= SampleWidth/2) return std::nullopt;
+    // Preserve a deeper gradient that already accounts for most of this strip.
+    if (existing && 2*agreesWithExisting >= verified.weight) return std::nullopt;
+
+    PageColors result;
+    const auto mean = verified.Mean();
+    if (std::ranges::all_of(anchors,[&](Oklab color) {
+            return ColorDistanceSquared(color,mean) <= EdgeColorToleranceSquared;
+        })) {
+        result.background.fill(mean);
+    } else {
+        return GradientPage(anchors);
+    }
+    return result;
+}
+
 Oklab FallbackColor(std::span<const std::uint32_t> band, std::span<const std::uint32_t> edge) {
-    const auto repeated = RepeatedColor(band);
     // Every continuous strip wider than half the taskbar contains its midpoint.
     const int middle = SampleWidth/2;
     const BandColor candidate{band,edge[middle]};
-    if (ColorDistanceSquared(candidate.color,repeated) <= EdgeColorToleranceSquared) return repeated;
     const auto touchesBar = [&](int x) { return candidate.Matches(edge[x]) && candidate.MatchesAt(x,0); };
     int first = middle, end = middle;
     while (first > 0 && touchesBar(first-1)) --first;
     while (end < SampleWidth && touchesBar(end)) ++end;
-    if (end-first <= SampleWidth/2) return repeated;
+    if (end-first <= SampleWidth/2) return AdjacentSurfaceColor(band);
 
     // One patch must reach the bar. The other may be visible only above a
     // shallow obstruction. Require a full sampling column at three depths.
@@ -463,7 +538,7 @@ Oklab FallbackColor(std::span<const std::uint32_t> band, std::span<const std::ui
     }
     DiscardNarrowRuns(exposed);
     DiscardNarrowRuns(aboveCover);
-    if (DistantPairs(exposed,aboveCover) + DistantPairs(aboveCover,exposed) < MinEdgePairs) return repeated;
+    if (DistantPairs(exposed,aboveCover) + DistantPairs(aboveCover,exposed) < MinEdgePairs) return AdjacentSurfaceColor(band);
 
     // Keep the normal edge samples wherever visible. For an obscured margin,
     // use the first verified upper row, with the same weight as an exposed tap.
@@ -484,13 +559,13 @@ PageColors ReadTaskbarColors(std::span<const std::uint32_t> capture, const Colum
     PageColors page;
     const auto surface = FindSurface(columns,runs,foreground);
     if (surface.gradient) {
-        auto& seam = page.seam.emplace();
+        SeamColors seam;
         for (std::size_t i = 0; i < seam.size(); ++i)
             seam[i] = Reconstruct(columns,runs,surface.support,(static_cast<float>(i)+.5f)*ColumnCount/seam.size()-.5f);
-        for (std::size_t i = 0; i < page.background.size(); ++i)
-            page.background[i] = SurfaceAt(seam,(static_cast<float>(i)+.5f)/page.background.size());
+        page = GradientPage(seam);
     }
     const auto edge = capture.last(SampleWidth);
+    if (const auto strip = ShallowEdgeSurface(pixels,edge,page.seam)) return *strip;
     auto shared = SharedEdgeColor(pixels,edge,page.seam);
     const auto nextRow = pixels.last(SampleWidth);
     if (!shared && !std::ranges::equal(edge,nextRow)) shared = SharedEdgeColor(pixels,nextRow,page.seam);
@@ -498,8 +573,7 @@ PageColors ReadTaskbarColors(std::span<const std::uint32_t> capture, const Colum
         page.seam.reset();
         page.background.fill(*shared);
     } else if (!page.seam) {
-        const auto dominant = DominantColor(columns,foreground,surface.support);
-        page.background.fill(dominant ? *dominant : FallbackColor(pixels,edge));
+        page.background.fill(FallbackColor(pixels,edge));
     }
     return page;
 }
