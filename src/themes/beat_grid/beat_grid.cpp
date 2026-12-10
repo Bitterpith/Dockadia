@@ -36,7 +36,10 @@ class BeatGrid final : public Scene {
 public:
     bool Load() override { return true; }
 
-    void SetPlaying(bool playing) override { audio_.SetListening(playing); }
+    void SetPlaying(bool playing) override {
+        if (!playing) sampler_.DiscardCandidate();
+        audio_.SetListening(playing);
+    }
 
     void SetLayout(const SceneLayout& layout) override {
         if (layout.pixelWidth <= 0 || layout.pixelHeight <= 0) return;

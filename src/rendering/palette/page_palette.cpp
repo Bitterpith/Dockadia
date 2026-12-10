@@ -621,6 +621,19 @@ ColumnWeights ForegroundCoverage(HWND foreground, RECT area, TaskbarEdge edge) {
     return coverage;
 }
 
+constexpr ULONGLONG SampleIntervalMs = 550;
+constexpr ULONGLONG PaletteConfirmationMs = 180;
+
+bool SimilarPalettes(const PageColors& a, const PageColors& b, float tolerance) {
+    constexpr auto count = SeamColors{}.size();
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto position = (static_cast<float>(i) + .5f) / count;
+        if (ColorDistanceSquared(TaskbarSurfaceAt(a, position), TaskbarSurfaceAt(b, position)) > tolerance * tolerance)
+            return false;
+    }
+    return true;
+}
+
 }
 
 std::optional<PageColors> PagePaletteSampler::Update(const SceneLayout& layout) {
@@ -629,41 +642,55 @@ std::optional<PageColors> PagePaletteSampler::Update(const SceneLayout& layout) 
     if (foreground != foreground_) {
         foreground_ = foreground;
         nextSample_ = now + 300;
+        DiscardCandidate();
     }
     const auto area = SamplingBand(layout,1,97);
     const bool moved = !IsRectEmpty(&lastArea_) && (lastEdge_ != layout.edge || !EqualRect(&lastArea_,&area));
+    if (candidateSince_ && (moved || *candidateSince_ < desktopSampleAfterMs ||
+                            now > nextSample_ + SampleIntervalMs)) DiscardCandidate();
     if ((!moved && now < nextSample_) || now < desktopSampleAfterMs) return std::nullopt;
     lastArea_ = area;
     lastEdge_ = layout.edge;
-    nextSample_ = now + 550;
+    nextSample_ = now + SampleIntervalMs;
 
-    std::optional<PageColors> page;
+    bool captured = false;
     if (const auto screen = GetDC(nullptr)) {
-        const bool captured = CapturePageBand(sample_,strip_,screen,layout,area);
-        if (captured) GdiFlush();
+        captured = CapturePageBand(sample_,strip_,screen,layout,area) && GdiFlush();
         ReleaseDC(nullptr,screen);
-        if (foreground != GetForegroundWindow()) return std::nullopt;
-        if (captured) {
-            const auto pixels = sample_.Pixels();
-            const auto coverage = ForegroundCoverage(foreground,area,layout.edge);
-            if (std::ranges::equal(lastCapture_,pixels) && lastCoverage_ == coverage && accepted_) {
-                nextSample_ = now + 1'100;
-                return std::nullopt;
-            }
-            lastCapture_.assign(pixels.begin(),pixels.end());
-            lastCoverage_ = coverage;
-            page = ReadTaskbarColors(pixels,coverage);
-        }
     }
-    if (!page) {
-        lastCapture_.clear();
-        page = NeutralTaskbarPalette(layout.light);
+    if (!captured || foreground != GetForegroundWindow()) {
+        DiscardCandidate();
+        return std::nullopt;
     }
 
-    // Only suppress redundant paints. Every new target comes from the current capture.
-    if (accepted_ == page) return std::nullopt;
-    accepted_ = page;
-    return page;
+    const auto pixels = sample_.Pixels();
+    const auto coverage = ForegroundCoverage(foreground,area,layout.edge);
+    const bool unchanged = measured_ && lastCoverage_ == coverage && std::ranges::equal(lastCapture_,pixels);
+    const auto colors = unchanged ? *measured_ : ReadTaskbarColors(pixels,coverage);
+    const bool checkingCandidate = candidateSince_.has_value();
+    const bool confirmed = checkingCandidate && SimilarPalettes(*measured_, colors, .024f);
+    if (!unchanged) {
+        lastCapture_.assign(pixels.begin(),pixels.end());
+        lastCoverage_ = coverage;
+        measured_ = colors;
+    }
+
+    if (accepted_ && SimilarPalettes(*accepted_, colors, .008f)) {
+        DiscardCandidate();
+        if (unchanged) nextSample_ = now + 2 * SampleIntervalMs;
+        return std::nullopt;
+    }
+    if (confirmed) {
+        DiscardCandidate();
+        accepted_ = colors;
+        return accepted_;
+    }
+
+    // Recheck a new change promptly. If the measurements keep disagreeing,
+    // use the normal sampling interval until the colour settles.
+    if (!checkingCandidate) nextSample_ = now + PaletteConfirmationMs;
+    candidateSince_ = now;
+    return std::nullopt;
 }
 
 }

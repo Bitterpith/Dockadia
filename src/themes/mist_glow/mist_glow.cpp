@@ -13,7 +13,10 @@ public:
     bool Load() override { return true; }
 
     bool TracksTaskbarControls() const override { return true; }
-    void SetPlaying(bool playing) override { audio_.SetListening(playing); }
+    void SetPlaying(bool playing) override {
+        if (!playing) sampler_.DiscardCandidate();
+        audio_.SetListening(playing);
+    }
     void SetLayout(const SceneLayout& layout) override {
         layout_ = layout;
         waves_.SetLayout(layout);

@@ -13,6 +13,9 @@ namespace {
 class DefaultBackground final : public Scene {
 public:
     bool Load() override { return true; }
+    void SetPlaying(bool playing) override {
+        if (!playing) sampler_.DiscardCandidate();
+    }
 
     void SetLayout(const SceneLayout& layout) override {
         const bool schemeChanged = layout.light != layout_.light;

@@ -13,6 +13,7 @@ inline constexpr int PageSampleColumns = 48;
 class PagePaletteSampler {
 public:
     std::optional<PageColors> Update(const SceneLayout& layout);
+    void DiscardCandidate() { candidateSince_.reset(); }
 
 private:
     Bitmap sample_;
@@ -23,6 +24,8 @@ private:
     TaskbarEdge lastEdge_{};
     HWND foreground_{};
     ULONGLONG nextSample_{};
+    std::optional<PageColors> measured_;
+    std::optional<ULONGLONG> candidateSince_; // When set, measured_ is awaiting confirmation.
     std::optional<PageColors> accepted_;
 };
 
