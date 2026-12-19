@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <audioclient.h>
 #include <audioclientactivationparams.h>
+#include <endpointvolume.h>
 #include <mmdeviceapi.h>
 #include <mmreg.h>
 #include <ks.h>
@@ -26,6 +27,7 @@ namespace {
 using Microsoft::WRL::ComPtr;
 using UniqueEvent = std::unique_ptr<void, decltype(&CloseHandle)>;
 constexpr auto RetryMs = 750u;
+constexpr auto StableStreamMs = 10'000u;
 constexpr auto CheckEndpointMs = 1000u;
 
 class ProcessLoopbackActivation final : public Microsoft::WRL::RuntimeClass<
@@ -40,13 +42,9 @@ public:
         request_.blob.cbSize = sizeof(params_);
         request_.blob.pBlobData = reinterpret_cast<BYTE*>(&params_);
         ComPtr<IActivateAudioInterfaceAsyncOperation> operation;
-        // Hold the activation parameters and event until the callback, even when stopping the worker.
-        AddRef();
+        // Windows retains the completion handler (including its parameters) until completion.
         if (FAILED(ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
-                    __uuidof(IAudioClient), &request_, this, &operation))) {
-            Release();
-            return {};
-        }
+                    __uuidof(IAudioClient), &request_, this, &operation))) return {};
         const HANDLE handles[]{stopped, ready_.get()};
         if (WaitForMultipleObjects(ARRAYSIZE(handles), handles, FALSE, 1500) != WAIT_OBJECT_0 + 1)
             return {};
@@ -59,7 +57,6 @@ public:
         if (SUCCEEDED(operation->GetActivateResult(&status, &result)) && SUCCEEDED(status) && result)
             result.As(&client_);
         SetEvent(ready_.get());
-        Release();
         return S_OK;
     }
 
@@ -109,7 +106,7 @@ float DecodeSample(const BYTE* bytes, SampleFormat format) {
 
 class PlaybackMeter {
 public:
-    bool Configure(const WAVEFORMATEX& format, UINT32 bufferFrames) {
+    bool Configure(const WAVEFORMATEX& format) {
         WORD tag = format.wFormatTag;
         if (tag == WAVE_FORMAT_EXTENSIBLE) {
             if (format.cbSize < sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX)) return false;
@@ -132,18 +129,17 @@ public:
         }
         sampleBytes_ = format.wBitsPerSample / 8;
         frameBytes_ = format.nBlockAlign;
-        if (!bufferFrames || !format.nSamplesPerSec || !format.nChannels ||
+        if (!format.nSamplesPerSec || !format.nChannels ||
             frameBytes_ < sampleBytes_ * format.nChannels)
             return false;
         channels_ = format.nChannels;
         sampleRate_ = format.nSamplesPerSec;
         leftWeight_ = 1.f / static_cast<float>((format.nChannels + 1) / 2);
         rightWeight_ = 1.f / static_cast<float>(std::max(1, format.nChannels / 2));
-        packet_.resize(static_cast<std::size_t>(bufferFrames) * frameBytes_);
         return true;
     }
 
-    bool Drain(IAudioCaptureClient& capture, bool analyzeSpectrum, bool analyzeLightPad,
+    bool Drain(IAudioCaptureClient& capture, const std::stop_token& stop, bool analyzeSpectrum, bool analyzeLightPad,
                PlaybackLevels& levels, bool& updated) {
         if (analyzeSpectrum && !analyzingSpectrum_) spectrum_.Configure(sampleRate_);
         if (analyzeLightPad && !analyzingLightPad_) lightPad_.Configure(sampleRate_);
@@ -152,14 +148,20 @@ public:
         const bool analyze = analyzeSpectrum || analyzeLightPad;
         unsigned samples{};
         float overall{};
-        for (;;) {
+        while (!stop.stop_requested()) {
             UINT32 available{};
             if (FAILED(capture.GetNextPacketSize(&available))) return false;
             if (!available) break;
+            if (available > sampleRate_) return false; // Limit a single capture packet to one second.
+            // Process loopback can report an unreliable buffer size before the first packet.
+            const auto required = static_cast<std::size_t>(available) * frameBytes_;
+            if (required > packet_.size()) packet_.resize(required);
             BYTE* data{};
             UINT32 frames{};
             DWORD flags{};
-            if (FAILED(capture.GetBuffer(&data, &frames, &flags, nullptr, nullptr))) return false;
+            const auto result = capture.GetBuffer(&data, &frames, &flags, nullptr, nullptr);
+            if (result == AUDCLNT_S_BUFFER_EMPTY) break;
+            if (FAILED(result)) return false;
 
             const bool hasSamples = analyze && data && !(flags & AUDCLNT_BUFFERFLAGS_SILENT);
             if (hasSamples) {
@@ -228,85 +230,173 @@ std::wstring EndpointId(IMMDeviceEnumerator& enumerator, ComPtr<IMMDevice>& endp
     return text ? text.get() : L"";
 }
 
-bool ReadStream(IAudioClient& client, const WAVEFORMATEX& format, DWORD streamFlags, HANDLE stopped,
-                std::atomic<PlaybackLevels>& levels, std::atomic<std::uint64_t>& sampledAt,
-                const std::atomic_bool& spectrumEnabled,
-                const std::atomic_bool& lightPadEnabled, audio::LightPadFrame& lightPad, std::mutex& lightPadMutex,
-                IMMDeviceEnumerator* endpoints = nullptr,
-                const std::wstring& deviceId = {}) {
+// A peak describes one device period. Confirm it over a short window before reconnecting.
+class EndpointPeak {
+public:
+    DWORD IntervalMs() const { return samples_ ? 100u : CheckEndpointMs; }
+
+    bool ConfirmsMissingSignal() {
+        if (!samples_ && !BindDefault()) return false;
+        float peak{};
+        if (FAILED(meter_->GetPeakValue(&peak))) {
+            meter_.Reset();
+            samples_ = hits_ = 0;
+            return false;
+        }
+        const bool active = peak > .001f;
+        if (!samples_ && !active) return false;
+        if (active) ++hits_;
+        if (++samples_ < 11) return false; // Initial peak plus ten 100 ms samples.
+        const bool sustained = hits_ >= 6;
+        samples_ = hits_ = 0;
+        ComPtr<IMMDevice> current;
+        return sustained && EndpointId(*enumerator_.Get(), current) == id_;
+    }
+
+private:
+    bool BindDefault() {
+        if (!enumerator_ && FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_INPROC_SERVER,
+                                                   IID_PPV_ARGS(&enumerator_)))) return false;
+        ComPtr<IMMDevice> endpoint;
+        const auto id = EndpointId(*enumerator_.Get(), endpoint);
+        if (id != id_) {
+            id_ = id;
+            meter_.Reset();
+        }
+        if (id.empty()) return false;
+        if (!meter_ && FAILED(endpoint->Activate(__uuidof(IAudioMeterInformation), CLSCTX_ALL, nullptr,
+                                                 reinterpret_cast<void**>(meter_.GetAddressOf())))) return false;
+        return true;
+    }
+
+    ComPtr<IMMDeviceEnumerator> enumerator_;
+    ComPtr<IAudioMeterInformation> meter_;
+    std::wstring id_;
+    unsigned samples_{}, hits_{};
+};
+
+enum class StreamResult { Stopped, StartFailed, Interrupted, DeviceChanged };
+
+struct CaptureSession {
+    const std::stop_token& stop;
+    HANDLE stopped;
+    std::atomic<PlaybackLevels>& levels;
+    std::atomic<std::uint64_t>& sampledAt;
+    const std::atomic_bool& spectrumEnabled;
+    const std::atomic_bool& lightPadEnabled;
+    audio::LightPadFrame& lightPad;
+    std::mutex& lightPadMutex;
+    bool retrying{};
+
+    StreamResult ReadStream(IAudioClient& client, const WAVEFORMATEX& format,
+                            IMMDeviceEnumerator* endpoints = nullptr, const std::wstring& deviceId = {});
+    StreamResult ReadPlayback();
+};
+
+StreamResult CaptureSession::ReadStream(IAudioClient& client, const WAVEFORMATEX& format,
+                                        IMMDeviceEnumerator* endpoints, const std::wstring& deviceId) {
+    const DWORD streamFlags = endpoints ? 0 : AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM;
     ComPtr<IAudioCaptureClient> capture;
     const UniqueEvent ready(CreateEventW(nullptr, FALSE, FALSE, nullptr), CloseHandle);
     PlaybackMeter meter;
-    UINT32 bufferFrames{};
     if (!ready ||
         FAILED(client.Initialize(AUDCLNT_SHAREMODE_SHARED,
             AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK | streamFlags, 0, 0, &format, nullptr)) ||
-        FAILED(client.GetBufferSize(&bufferFrames)) || !meter.Configure(format, bufferFrames) ||
+        !meter.Configure(format) ||
         FAILED(client.SetEventHandle(ready.get())) ||
-        FAILED(client.GetService(IID_PPV_ARGS(&capture))) || FAILED(client.Start())) return false;
+        FAILED(client.GetService(IID_PPV_ARGS(&capture))) || FAILED(client.Start())) return StreamResult::StartFailed;
 
     const HANDLE handles[]{stopped, ready.get()};
+    EndpointPeak peak;
+    bool hadSignal{};
+    ULONGLONG healthySince{}, lastPacket{};
     auto checkEndpoint = GetTickCount64() + CheckEndpointMs;
+    auto result = StreamResult::Interrupted;
     for (;;) {
         const auto now = GetTickCount64();
-        if (endpoints && now >= checkEndpoint) {
-            ComPtr<IMMDevice> current;
-            if (EndpointId(*endpoints, current) != deviceId) break;
-            checkEndpoint = now + CheckEndpointMs;
+        if (now >= checkEndpoint) {
+            if (endpoints) {
+                ComPtr<IMMDevice> current;
+                if (EndpointId(*endpoints, current) != deviceId) {
+                    result = StreamResult::DeviceChanged;
+                    break;
+                }
+            } else if (hadSignal) {
+                peak = {};
+                hadSignal = false;
+            } else if (peak.ConfirmsMissingSignal()) {
+                break;
+            }
+            checkEndpoint = now + peak.IntervalMs();
         }
-        const auto timeout = endpoints ? static_cast<DWORD>(checkEndpoint - now) : CheckEndpointMs;
-        const auto wait = WaitForMultipleObjects(ARRAYSIZE(handles), handles, FALSE,
-                                                  timeout);
+        const auto timeout = static_cast<DWORD>(checkEndpoint - now);
+        const auto wait = WaitForMultipleObjects(ARRAYSIZE(handles), handles, FALSE, timeout);
+        if (wait == WAIT_OBJECT_0) {
+            result = StreamResult::Stopped;
+            break;
+        }
         if (wait != WAIT_OBJECT_0 + 1 && wait != WAIT_TIMEOUT) break;
         PlaybackLevels value;
         bool updated{};
         const bool spectrum = spectrumEnabled.load(std::memory_order_relaxed);
         const bool pad = lightPadEnabled.load(std::memory_order_relaxed);
-        if (!meter.Drain(*capture.Get(), spectrum, pad, value, updated)) break;
+        if (!meter.Drain(*capture.Get(), stop, spectrum, pad, value, updated)) break;
         if (updated) {
+            hadSignal |= (spectrum && value.rms >= PlaybackSignalFloor) ||
+                         (pad && meter.LightPadFrame().rms >= PlaybackSignalFloor);
             if (spectrum) levels.store(value, std::memory_order_relaxed);
-            sampledAt.store(GetTickCount64(), std::memory_order_release);
+            const auto at = GetTickCount64();
+            if (retrying && !endpoints) {
+                // Silence is normal. A gap without packets cannot count as stable capture.
+                if (!lastPacket || at - lastPacket > CheckEndpointMs) healthySince = at;
+                lastPacket = at;
+                if (at - healthySince >= StableStreamMs) retrying = false;
+            }
+            sampledAt.store(at, std::memory_order_release);
             if (pad) {
                 const std::lock_guard lock(lightPadMutex);
                 lightPad = meter.LightPadFrame();
-                lightPad.sampledAtMs = GetTickCount64();
+                lightPad.sampledAtMs = at;
             }
         }
     }
     client.Stop();
-    return true;
+    return result;
 }
 
-void ReadPlayback(HANDLE stopped, std::atomic<PlaybackLevels>& levels, std::atomic<std::uint64_t>& sampledAt,
-                  const std::atomic_bool& spectrumEnabled,
-                  const std::atomic_bool& lightPadEnabled, audio::LightPadFrame& lightPad, std::mutex& lightPadMutex) {
+StreamResult CaptureSession::ReadPlayback() {
     constexpr WAVEFORMATEX processFormats[]{
         {WAVE_FORMAT_IEEE_FLOAT, 2, 48000, 384000, 8, 32, 0},
         {WAVE_FORMAT_PCM, 2, 44100, 176400, 4, 16, 0},
     };
-    for (const auto& format : processFormats) {
-        if (WaitForSingleObject(stopped, 0) != WAIT_TIMEOUT) return;
+    retrying = false;
+    for (std::size_t i = 0; i < std::size(processFormats);) {
+        if (stop.stop_requested()) return StreamResult::Stopped;
+        if (retrying && WaitForSingleObject(stopped, RetryMs) != WAIT_TIMEOUT) return StreamResult::Stopped;
         const auto activation = Microsoft::WRL::Make<ProcessLoopbackActivation>();
         if (!activation) break;
         const auto client = activation->Open(stopped);
         if (!client) break;
-        if (ReadStream(*client.Get(), format, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM, stopped,
-                       levels, sampledAt, spectrumEnabled, lightPadEnabled, lightPad, lightPadMutex)) return;
+        const auto result = ReadStream(*client.Get(), processFormats[i]);
+        if (result == StreamResult::Stopped) return result;
+        if (retrying) break;
+        if (result == StreamResult::StartFailed) ++i;
+        else retrying = true;
     }
-    if (WaitForSingleObject(stopped, 0) != WAIT_TIMEOUT) return;
+    if (stop.stop_requested()) return StreamResult::Stopped;
 
     ComPtr<IMMDeviceEnumerator> enumerator;
     ComPtr<IMMDevice> endpoint;
     ComPtr<IAudioClient> client;
     if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_INPROC_SERVER,
-                                 IID_PPV_ARGS(&enumerator)))) return;
+                                 IID_PPV_ARGS(&enumerator)))) return StreamResult::StartFailed;
     const auto id = EndpointId(*enumerator.Get(), endpoint);
     if (id.empty() || FAILED(endpoint->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
-                                               reinterpret_cast<void**>(client.GetAddressOf())))) return;
+                                               reinterpret_cast<void**>(client.GetAddressOf())))) return StreamResult::StartFailed;
     WAVEFORMATEX* rawFormat{};
-    if (FAILED(client->GetMixFormat(&rawFormat))) return;
+    if (FAILED(client->GetMixFormat(&rawFormat))) return StreamResult::StartFailed;
     const std::unique_ptr<WAVEFORMATEX, decltype(&CoTaskMemFree)> format(rawFormat, CoTaskMemFree);
-    ReadStream(*client.Get(), *format, 0, stopped, levels, sampledAt, spectrumEnabled, lightPadEnabled, lightPad, lightPadMutex, enumerator.Get(), id);
+    return ReadStream(*client.Get(), *format, enumerator.Get(), id);
 }
 
 struct AudioMonitor {
@@ -384,9 +474,13 @@ void PlaybackAudio::Run(std::stop_token stop) {
         const UniqueEvent stopped(CreateEventW(nullptr, TRUE, FALSE, nullptr), CloseHandle);
         if (stopped) {
             const std::stop_callback wakeOnStop(stop, [handle = stopped.get()] { SetEvent(handle); });
+            CaptureSession session{stop, stopped.get(), levels_, sampledAt_, spectrumEnabled_, lightPadEnabled_,
+                                   lightPad_, lightPadMutex_};
             while (!stop.stop_requested()) {
-                ReadPlayback(stopped.get(), levels_, sampledAt_, spectrumEnabled_, lightPadEnabled_, lightPad_, lightPadMutex_);
+                const auto result = session.ReadPlayback();
                 sampledAt_.store(0, std::memory_order_release);
+                if (result == StreamResult::Stopped) break;
+                if (result == StreamResult::DeviceChanged) continue;
                 if (WaitForSingleObject(stopped.get(), RetryMs) != WAIT_TIMEOUT) break;
             }
         }
