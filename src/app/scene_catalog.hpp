@@ -7,9 +7,14 @@
 
 namespace dockadia {
 
+struct UiText {
+    const wchar_t* chinese;
+    const wchar_t* english;
+};
+
 struct SceneEntry {
     std::wstring_view command;
-    const wchar_t* label;
+    UiText label;
     std::unique_ptr<Scene> (*create)();
     unsigned commandId;
     bool glass{};

@@ -43,9 +43,17 @@ constexpr auto ScenePreference = L"SelectedScene";
 constexpr UINT SceneGeometryIntervalMs = 500;
 constexpr UINT IdleIntervalMs = 900;
 constexpr ULONGLONG MenuSampleDelayMs = 220;
-constexpr auto PortableMissingComponent = L"缺少任务栏组件。请完整解压 Dockadia 压缩包，再运行 Dockadia.exe。";
+
 using FrameClock = std::chrono::steady_clock;
 using FrameDeadline = FrameClock::time_point;
+
+const wchar_t* Localize(dockadia::UiText text) {
+    static const bool chinese = PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_CHINESE;
+    return chinese ? text.chinese : text.english;
+}
+
+constexpr dockadia::UiText StartupError{
+    L"无法更改开机自启动设置。", L"Couldn't change the startup setting."};
 
 std::wstring ReadPreference(const wchar_t* key) {
     wchar_t command[64]{};
@@ -103,7 +111,7 @@ winrt::fire_and_forget ChangePackagedStartup(StartupTask task, bool enable) {
         const auto state = co_await task.RequestEnableAsync();
         if (state == StartupTaskState::Enabled || state == StartupTaskState::EnabledByPolicy) co_return;
     } catch (const winrt::hresult_error&) {}
-    MessageBoxW(nullptr, L"无法更改开机自启动设置。", L"Dockadia", MB_OK | MB_ICONWARNING);
+    MessageBoxW(nullptr, Localize(StartupError), L"Dockadia", MB_OK | MB_ICONWARNING);
 }
 
 std::wstring StartupCommandLine() {
@@ -248,7 +256,10 @@ public:
     StartupTask startupTask_{nullptr};
 
     const wchar_t* MissingComponentNotice() const {
-        return packaged_ ? L"缺少任务栏组件，请重新安装 Dockadia。" : PortableMissingComponent;
+        if (packaged_) return Localize({L"缺少任务栏组件，请重新安装 Dockadia。",
+                                        L"The taskbar component is missing. Reinstall Dockadia."});
+        return Localize({L"缺少任务栏组件。请完整解压 Dockadia 压缩包，再运行 Dockadia.exe。",
+                         L"The taskbar component is missing. Extract all files from the Dockadia ZIP, then run Dockadia.exe."});
     }
 
     void Start(HWND window, HWND tray) {
@@ -416,7 +427,7 @@ public:
         }
         const auto scenes = dockadia::SceneCatalog();
         for (UINT i = 0; i < scenes.size(); ++i) {
-            AppendMenuW(menu, MF_STRING, SceneCommand + i, scenes[i].label);
+            AppendMenuW(menu, MF_STRING, SceneCommand + i, Localize(scenes[i].label));
             if (scenes[i].glass && i + 1 < scenes.size() && !scenes[i + 1].glass)
                 AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
         }
@@ -428,7 +439,7 @@ public:
         if (dockadia::TaskbarComponentMissing()) notice = MissingComponentNotice();
         else if (std::ranges::any_of(targets_, [now](const auto& target) {
             return target.unavailableSince && now - target.unavailableSince >= 5000;
-        })) notice = L"暂时无法应用主题";
+        })) notice = Localize({L"暂时无法应用主题", L"Theme temporarily unavailable"});
         if (notice) {
             AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, notice);
             AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -456,8 +467,9 @@ public:
                 startupCommand.c_str(), -1, TRUE) == CSTR_EQUAL;
         }
         AppendMenuW(menu, MF_STRING | (startupEnabled ? MF_CHECKED : MF_UNCHECKED) |
-                    (startupAvailable ? MF_ENABLED : MF_GRAYED), StartupMenuCommand, L"开机自启动");
-        AppendMenuW(menu, MF_STRING, ExitCommand, L"退出");
+                    (startupAvailable ? MF_ENABLED : MF_GRAYED), StartupMenuCommand,
+                    Localize({L"开机自启动", L"Start with Windows"}));
+        AppendMenuW(menu, MF_STRING, ExitCommand, Localize({L"退出", L"Exit"}));
         POINT cursor{};
         GetCursorPos(&cursor);
         menuOpen_ = true;
@@ -501,7 +513,7 @@ public:
             if (packaged_) {
                 if (task && startupAvailable) ChangePackagedStartup(task, !startupEnabled);
             } else if (!SetStartupRegistration(startupCommand, !startupEnabled)) {
-                MessageBoxW(nullptr, L"无法更改开机自启动设置。", L"Dockadia", MB_OK | MB_ICONWARNING);
+                MessageBoxW(nullptr, Localize(StartupError), L"Dockadia", MB_OK | MB_ICONWARNING);
             }
             break;
         case ExitCommand:

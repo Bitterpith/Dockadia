@@ -66,14 +66,14 @@ std::unique_ptr<Scene> MakeAquarium() { return std::make_unique<AquariumScene>()
 std::unique_ptr<Scene> MakePond() { return std::make_unique<PondScene>(); }
 
 constexpr SceneEntry Catalog[]{
-    {L"--default", L"默认", MakeDefaultBackground, 7},
-    {L"--mist-glow", L"流光", MakeMistGlow, 0},
-    {L"--beat-grid", L"打击垫", MakeBeatGrid, 6},
-    {L"--frosted", L"毛玻璃", MakeFrostedGlass, 1, true},
-    {L"--liquid", L"液态玻璃", MakeLiquidGlass, 2, true},
-    {L"--aquarium", L"鱼鱼", MakeAquarium, 3},
-    {L"--pond", L"橘哩", MakePond, 4},
-    {L"--janitor", L"轨道环卫", MakeZeroGravityJanitor, 5},
+    {L"--default", {L"默认", L"Default"}, MakeDefaultBackground, 7},
+    {L"--mist-glow", {L"流光", L"Light Waves"}, MakeMistGlow, 0},
+    {L"--beat-grid", {L"打击垫", L"Beat Pads"}, MakeBeatGrid, 6},
+    {L"--frosted", {L"毛玻璃", L"Frosted Glass"}, MakeFrostedGlass, 1, true},
+    {L"--liquid", {L"液态玻璃", L"Liquid Glass"}, MakeLiquidGlass, 2, true},
+    {L"--aquarium", {L"鱼鱼", L"Fishies"}, MakeAquarium, 3},
+    {L"--pond", {L"橘哩", L"Ginger"}, MakePond, 4},
+    {L"--janitor", {L"轨道环卫", L"Space Janitor"}, MakeZeroGravityJanitor, 5},
 };
 
 }
