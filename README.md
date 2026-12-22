@@ -1,19 +1,21 @@
 # Dockadia
 
-Dockadia 为 Windows 原生任务栏提供可切换的主题，包含一些更有质感的材质或轻互动性的场景主题。
+English | [简体中文](README.zh-CN.md)
 
-## 使用
+Dockadia offers a selection of themes for the native Windows taskbar, including refined material effects and lightly interactive scenes.
 
-适用于 Windows 11 x64。解压后，双击 `Dockadia.exe` 即可运行。
+## Getting Started
 
-右键单击 Dockadia 托盘图标可打开主题菜单。左键单击可触发当前主题的互动。
+Requires Windows 11 x64. Extract the ZIP file and double-click `Dockadia.exe` to get started.
 
-更新时先退出 Dockadia。如果 Windows 提示文件正在使用，把新版解压到新文件夹再运行。新版需重新勾选「开机自启动」。
+Right-click the Dockadia icon in the system tray to open the theme menu. Left-click to interact with the current theme.
 
-## 构建
+Exit Dockadia before updating. If Windows reports that files are in use, extract the new version to a new folder and run it from there. Re-enable "Start with Windows" after updating.
 
-安装 Visual Studio Build Tools 的 MSVC x64 工具集和 Windows 11 SDK，运行 `build.cmd`。运行 `package.ps1` 可生成便携包，输出在 `out/`。
+## Building from Source
 
-## 许可证
+Install Visual Studio Build Tools with the MSVC x64 toolset and the Windows 11 SDK, then run `build.cmd`. Run `package.ps1` to create a portable package in `out/`.
+
+## License
 
 [MIT](LICENSE)
